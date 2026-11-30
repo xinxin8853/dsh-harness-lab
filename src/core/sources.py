@@ -57,6 +57,30 @@ TRUSTED_DOMAINS = {
     "36kr.com",
 }
 
+# 这些海外权威媒体普遍启用 Cloudflare、付费墙或地区限制，正文抓取成功率极低。
+# 对它们直接使用 Tavily 摘要，避免在注定失败的请求上浪费时间。
+SUMMARY_ONLY_DOMAINS = {
+    "apnews.com",
+    "bbc.com",
+    "bbc.co.uk",
+    "bloomberg.com",
+    "businessinsider.com",
+    "cnbc.com",
+    "cnn.com",
+    "economist.com",
+    "forbes.com",
+    "ft.com",
+    "nytimes.com",
+    "reuters.com",
+    "scmp.com",
+    "theguardian.com",
+    "theverge.com",
+    "technologyreview.com",
+    "washingtonpost.com",
+    "wired.com",
+    "wsj.com",
+}
+
 
 def domain_of(url: str) -> str:
     host = urlsplit(url).netloc.lower()
@@ -75,6 +99,11 @@ def is_blocked(domain: str) -> bool:
 def source_weight(domain: str) -> int:
     """0 表示权威来源，1 表示普通来源；用于排序。"""
     return 0 if _matches(domain, TRUSTED_DOMAINS) else 1
+
+
+def is_summary_only_domain(domain: str) -> bool:
+    """是否跳过正文抓取、直接使用 Tavily 摘要（反爬 / 付费墙站点）。"""
+    return _matches(domain, SUMMARY_ONLY_DOMAINS)
 
 
 _LISTING_RE = re.compile(

@@ -7,8 +7,8 @@
 
 from __future__ import annotations
 
-import ui
-from agent import SimpleAgent
+from . import ui
+from .agent import SimpleAgent
 
 
 def run_repl(agent: SimpleAgent) -> None:

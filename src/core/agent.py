@@ -1,10 +1,11 @@
 """agent.py —— 把模糊需求转成 JSON 采集计划的极简 Agent。
 
-SimpleAgent 只做四件事：
+SimpleAgent 只做五件事：
 1. 在 chat() 中用 System Prompt 让模型扮演「网络信息采集规划专家」；
 2. 把模型返回的 JSON 解析成采集计划；
 3. 并发执行采集计划（Tavily 搜索，按 URL 和标题去重）；
-4. 把检索结果作为上下文再次交给模型，生成自然语言回答。
+4. 对排名靠前的结果，调用 fetcher 深度爬取网页正文；
+5. 把抓取到的真实正文作为上下文再次交给模型，生成自然语言回答。
 """
 
 from __future__ import annotations
@@ -15,11 +16,18 @@ import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-import ui
-from llm import DEFAULT_MODEL, DEEPSEEK_BASE_URL, LLMClient
-from searcher import SearchHit, TavilySearcher
-from session import Session
-from sources import domain_of, is_blocked, is_listing_page, source_weight
+from . import ui
+from .fetcher import fetch
+from .llm import DEFAULT_MODEL, DEEPSEEK_BASE_URL, LLMClient
+from .searcher import SearchHit, TavilySearcher
+from .session import Session
+from .sources import (
+    domain_of,
+    is_blocked,
+    is_listing_page,
+    is_summary_only_domain,
+    source_weight,
+)
 
 _TRACKING_KEYS = {"from", "ref", "scm", "source", "spm"}
 _NEAR_DUPLICATE_THRESHOLD = 0.80
@@ -43,7 +51,7 @@ JSON 格式：
 """
 
 ANSWER_SYSTEM_PROMPT = """你是一名严谨的调研分析助手。
-用户会提出一个问题，同时你会拿到一次网络检索的结果（标题、URL、摘要）。
+用户会提出一个问题，同时你会拿到一次网络检索的结果（标题、URL、摘要，以及部分网页的正文内容）。
 请基于这些检索结果，用自然、连贯的中文直接回答用户的问题。
 
 要求：
@@ -54,7 +62,7 @@ ANSWER_SYSTEM_PROMPT = """你是一名严谨的调研分析助手。
 
 
 class SimpleAgent:
-    """最简 Agent：理解需求 -> 生成采集计划 -> 执行采集。"""
+    """最简 Agent：理解需求 -> 生成采集计划 -> 执行采集 -> 深度阅读作答。"""
 
     def __init__(
         self,
@@ -69,9 +77,6 @@ class SimpleAgent:
         json_mode: bool = False,
         searcher: TavilySearcher | None = None,
     ) -> None:
-        # 注意：json_mode=True 会用 response_format 强制模型只吐纯 JSON，
-        # 与「先总结、再输出 JSON」的要求冲突，所以这里默认关闭。
-        # 允许注入现成的 llm / searcher（便于测试）；否则按参数自行创建。
         if llm is None:
             llm = LLMClient(
                 api_key=api_key,
@@ -96,32 +101,93 @@ class SimpleAgent:
         ]
 
     def chat(self, user_message: str) -> str:
-        """把用户输入转成采集计划并执行，再让模型基于检索结果作答。
-
-        第一次调用生成 JSON 采集计划；若检索到结果，则把结果作为上下文
-        第二次调用模型，返回自然语言回答。会话历史只记录最终回答，
-        避免把 JSON 计划和冗长的检索原文带进后续对话。
-        """
+        """把用户输入转成采集计划并执行，再让模型基于检索结果作答。"""
         messages = self._build_messages(user_message)
-
-        # 先记录用户消息；请求失败时回滚，保持历史干净。
         self.session.add("user", user_message)
+        
         try:
             reply = self.llm.complete(messages)
         except Exception:
-            self.session.pop()  # 回滚刚写入的用户消息
+            self.session.pop()
             raise
 
         plan = self._parse_plan(reply)
         hits = self._run_plan(plan)
 
         if not hits:
-            # 没有可用的检索结果：直接返回计划的原始回复。
             self.session.add("assistant", reply)
             return reply
 
+        # ==== 深度爬取正文：摘要优先站点直接跳过，节省等待时间 ====
+        # 只处理排名前 3 的结果，避免网络请求过多导致卡顿
+        top_hits = hits[:3]
+        summary_only_hits = [
+            hit for hit in top_hits if is_summary_only_domain(domain_of(hit.url))
+        ]
+        crawl_hits = [
+            hit for hit in top_hits if not is_summary_only_domain(domain_of(hit.url))
+        ]
+
+        for hit in summary_only_hits:
+            ui.info(
+                f"  ⏭️ [跳过正文抓取] {domain_of(hit.url)} - "
+                "权威媒体/反爬站点，直接使用 Tavily 摘要"
+            )
+
+        fetched_contexts: list[str] = []
+        if crawl_hits:
+            print(ui.colored("\n🕸️  开始深度爬取网页正文...", ui.CYAN))
+
+            def fetch_hit_content(hit: SearchHit) -> str | None:
+                res = fetch(hit.url, timeout=8.0)
+                if res.ok:
+                    # 截取前 3000 字，避免 token 超出限制
+                    return f"【{hit.title}】\n来源: {hit.url}\n正文：{res.text[:3000]}"
+                return None
+
+            try:
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    futures = {pool.submit(fetch_hit_content, hit): hit for hit in crawl_hits}
+                    for future in as_completed(futures):
+                        hit = futures[future]
+                        try:
+                            content = future.result()
+                        except Exception as exc:
+                            # 单个站点异常不能中断整体流程
+                            ui.warn(
+                                f"  ⚠️ [爬取失败] {domain_of(hit.url)} - "
+                                f"{type(exc).__name__}: {exc}，使用搜索摘要替代"
+                            )
+                            continue
+                        if content:
+                            ui.success(
+                                f"  ✅ [爬取成功] {domain_of(hit.url)} - {hit.title[:20]}..."
+                            )
+                            fetched_contexts.append(content)
+                        else:
+                            ui.warn(
+                                f"  ⚠️ [爬取失败] {domain_of(hit.url)} - 使用搜索摘要替代"
+                            )
+            except Exception as exc:
+                # 线程池创建 / 调度失败等极端情况，同样降级使用摘要
+                ui.warn(
+                    f"  ⚠️ [爬取异常] {type(exc).__name__}: {exc}，将使用搜索摘要作答。"
+                )
+
+        if not crawl_hits:
+            ui.info("  💡 前 3 条均为摘要优先站点，已跳过全部正文抓取，直接使用 Tavily 摘要。")
+        elif not fetched_contexts:
+            ui.warn("  ⚠️ 正文爬取全部失败，将降级使用搜索引擎摘要作答。")
+        # ==========================================================
+
         try:
-            answer = self._answer_with_results(user_message, plan, hits)
+            answer = self._answer_with_results(
+                user_message,
+                plan,
+                hits,
+                fetched_contexts,
+                skipped_fetches=len(summary_only_hits),
+            )
         except Exception as exc:
             self.session.add("assistant", reply)
             ui.error(f"⚠️  [回答生成失败] {type(exc).__name__}: {exc}")
@@ -134,17 +200,47 @@ class SimpleAgent:
         self.session.add("assistant", answer)
         return answer
 
-    def _answer_with_results(self, user_message: str, plan: dict, hits: list[SearchHit]) -> str:
-        """把检索结果作为上下文交给模型，生成自然语言回答（不输出 JSON）。"""
+    def _answer_with_results(
+        self,
+        user_message: str,
+        plan: dict,
+        hits: list[SearchHit],
+        fetched_contexts: list[str],
+        skipped_fetches: int = 0,
+    ) -> str:
+        """把真实的网页正文作为上下文交给模型，生成自然语言回答（Markdown格式）。"""
         goal = plan.get("goal")
         parts = [f"用户的问题：{user_message}"]
         if isinstance(goal, str) and goal.strip():
             parts.append(f"调研目标：{goal.strip()}")
+
+        # 1. 插入真实抓取到的网页正文；权威媒体则直接使用 Tavily 摘要
+        if fetched_contexts:
+            parts.append("以下是从部分网页中抓取到的真实正文内容：\n\n" + "\n\n".join(fetched_contexts))
+            parts.append("请优先基于上述正文内容回答。")
+            if skipped_fetches:
+                parts.append(
+                    f"另有 {skipped_fetches} 条权威媒体结果因反爬限制跳过了正文抓取，"
+                    "请直接使用下方检索结果中的摘要。"
+                )
+        elif skipped_fetches:
+            parts.append(
+                f"{skipped_fetches} 条权威媒体结果因反爬限制跳过了正文抓取，"
+                "以下直接使用搜索引擎摘要："
+            )
+        else:
+            parts.append("未成功抓取到网页正文，以下提供搜索引擎摘要：")
+
+        # 2. 兜底提供所有搜索结果的列表，方便模型标注来源
         parts.append(
-            f"以下是一次网络检索得到的 {len(hits)} 条结果（按相关性排序）：\n\n"
-            f"{self._format_results(hits)}\n\n"
-            "请基于上述检索结果回答用户的问题。"
+            f"\n以下是全部 {len(hits)} 条检索结果（请根据序号进行来源标注）：\n"
+            f"{self._format_results(hits)}"
         )
+        
+        parts.append(
+            "\n\n请综合以上信息回答问题，并**使用 Markdown 表格或列表排版**，以便于阅读。"
+        )
+
         return self.llm.complete(
             [
                 {"role": "system", "content": ANSWER_SYSTEM_PROMPT},
@@ -153,7 +249,7 @@ class SimpleAgent:
         )
 
     @staticmethod
-    def _format_results(hits: list[SearchHit], limit: int = 30, snippet: int = 500) -> str:
+    def _format_results(hits: list[SearchHit], limit: int = 30, snippet: int = 300) -> str:
         """把检索结果格式化成带序号、可标注来源的纯文本上下文。"""
         blocks: list[str] = []
         for index, hit in enumerate(hits[:limit], 1):
@@ -169,13 +265,7 @@ class SimpleAgent:
 
     @staticmethod
     def _parse_plan(reply: str) -> dict:
-        """从回复中提取 JSON；允许 JSON 前面带一段自然语言总结。
-
-        模型不听话时返回空计划，不让程序崩溃。
-        """
         text = reply.strip()
-
-        # 优先取 ```json ... ``` 代码块；没有代码块就在全文里找第一个合法 JSON 对象。
         fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.IGNORECASE | re.DOTALL)
         if fence:
             text = fence.group(1).strip()
@@ -189,7 +279,6 @@ class SimpleAgent:
                 continue
             if not isinstance(plan, dict):
                 continue
-            # 优先认带计划字段的对象，避免误把总结里的普通花括号当成计划。
             if any(key in plan for key in ("goal", "targets", "keywords")):
                 return plan
             if fallback is None:
@@ -198,7 +287,6 @@ class SimpleAgent:
 
     @staticmethod
     def _clean_list(value: object) -> list[str]:
-        """把模型给的列表规整成去重后的字符串列表，保持原顺序。"""
         if not isinstance(value, list):
             return []
         seen: set[str] = set()
@@ -215,16 +303,14 @@ class SimpleAgent:
 
     @staticmethod
     def _clean_max_results(value: object, default: int = 10) -> int:
-        """限制单次抓取条数，避免模型给出离谱数字。"""
         try:
-            number = int(value)  # type: ignore[arg-type]
+            number = int(value)
         except (TypeError, ValueError):
             return default
         return max(1, min(number, 50))
 
     @staticmethod
     def _build_query(keyword: str) -> str:
-        """给关键词补新闻意图词，否则搜索引擎会返回实体百科页。"""
         if re.search(r"[一-鿿]", keyword):
             if any(word in keyword for word in ("最新", "新闻", "消息", "动态", "进展")):
                 return keyword
@@ -235,7 +321,6 @@ class SimpleAgent:
 
     @staticmethod
     def _parse_time_range(value: object) -> str | None:
-        """把「最近7天」这类自然语言映射成 Tavily 的 time_range 枚举。"""
         if not isinstance(value, str):
             return None
         match = re.search(r"(\d+)\s*[天日]", value)
@@ -280,7 +365,6 @@ class SimpleAgent:
     def _dedupe_near_titles(
         hits: list[SearchHit], threshold: float = _NEAR_DUPLICATE_THRESHOLD
     ) -> tuple[list[SearchHit], int]:
-        """合并同一事件的不同站点转载；hits 需已按质量排序，保留排名靠前者。"""
         kept: list[SearchHit] = []
         kept_titles: list[str] = []
         removed = 0
@@ -298,7 +382,6 @@ class SimpleAgent:
         return kept, removed
 
     def _run_plan(self, plan: dict) -> list[SearchHit]:
-        """执行采集计划：并发搜索 -> 去重 -> 打印结果，返回最终结果列表。"""
         if not plan:
             ui.error("⚠️  [规划失败] 模型没有返回合法的 JSON 采集计划。")
             return []
