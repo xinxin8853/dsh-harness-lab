@@ -7,16 +7,17 @@
 
 from __future__ import annotations
 
+import ui
 from agent import SimpleAgent
 
 
 def run_repl(agent: SimpleAgent) -> None:
     """读取用户输入，调用 agent 对话，直到输入 exit / quit 或 EOF。"""
-    print("MiniAgent 已启动，输入 exit 退出。")
+    ui.print_welcome()
 
     while True:
         try:
-            user_input = input("你: ").strip()
+            user_input = input(ui.colored("你: ", ui.BRIGHT_CYAN, bold=True)).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             break
@@ -26,8 +27,13 @@ def run_repl(agent: SimpleAgent) -> None:
         if user_input.lower() in {"exit", "quit"}:
             break
 
+        print()
         answer = agent.chat(user_input)
-        print(f"助手: {answer}")
+        print()
+        print(ui.colored("助手: ", ui.BRIGHT_GREEN, bold=True))
+        ui.print_reply(answer)
+
+    print(ui.colored("👋 已退出 MiniAgent，再见！", ui.CYAN))
 
 
 def main() -> None:
