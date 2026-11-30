@@ -16,18 +16,12 @@ import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from . import ui
-from .fetcher import fetch
-from .llm import DEFAULT_MODEL, DEEPSEEK_BASE_URL, LLMClient
-from .searcher import SearchHit, TavilySearcher
-from .session import Session
-from .sources import (
-    domain_of,
-    is_blocked,
-    is_listing_page,
-    is_summary_only_domain,
-    source_weight,
-)
+import ui
+from fetcher import fetch
+from llm import DEFAULT_MODEL, DEEPSEEK_BASE_URL, LLMClient
+from searcher import SearchHit, TavilySearcher
+from session import Session
+from sources import domain_of, is_blocked, is_listing_page, source_weight
 
 _TRACKING_KEYS = {"from", "ref", "scm", "source", "spm"}
 _NEAR_DUPLICATE_THRESHOLD = 0.80
@@ -57,7 +51,10 @@ ANSWER_SYSTEM_PROMPT = """你是一名严谨的调研分析助手。
 要求：
 - 只输出自然语言答案，不要输出 JSON，也不要复述采集计划；
 - 优先使用检索结果中的事实，关键结论后用 [序号] 标注来源；
-- 如果检索结果不足以回答问题，请如实说明哪些信息缺失，不要编造。
+- 如果检索结果不足以回答问题，请如实说明哪些信息缺失，不要编造；
+- 如果你觉得现有的搜索词不够精准，需要补充搜索，请在回答的最后单独一行输出：
+  [Need More Search: 新的搜索关键词]
+  系统会自动为你执行第二次搜索。如果你觉得信息足够了，就不要输出这一行。
 """
 
 
@@ -92,7 +89,6 @@ class SimpleAgent:
         self.session = session or Session(system_prompt=self.system_prompt)
 
     def _build_messages(self, user_message: str) -> list[dict[str, str]]:
-        """System Prompt + 历史记录 + 当前用户消息。"""
         history = [m for m in self.session.messages() if m["role"] != "system"]
         return [
             {"role": "system", "content": self.system_prompt},
@@ -101,7 +97,6 @@ class SimpleAgent:
         ]
 
     def chat(self, user_message: str) -> str:
-        """把用户输入转成采集计划并执行，再让模型基于检索结果作答。"""
         messages = self._build_messages(user_message)
         self.session.add("user", user_message)
         
@@ -118,128 +113,94 @@ class SimpleAgent:
             self.session.add("assistant", reply)
             return reply
 
-        # ==== 深度爬取正文：摘要优先站点直接跳过，节省等待时间 ====
-        # 只处理排名前 3 的结果，避免网络请求过多导致卡顿
-        top_hits = hits[:3]
-        summary_only_hits = [
-            hit for hit in top_hits if is_summary_only_domain(domain_of(hit.url))
-        ]
-        crawl_hits = [
-            hit for hit in top_hits if not is_summary_only_domain(domain_of(hit.url))
-        ]
+        # 第一轮：基于初始结果的深度爬取与作答
+        answer = self._process_and_answer(user_message, plan, hits)
 
-        for hit in summary_only_hits:
-            ui.info(
-                f"  ⏭️ [跳过正文抓取] {domain_of(hit.url)} - "
-                "权威媒体/反爬站点，直接使用 Tavily 摘要"
-            )
-
-        fetched_contexts: list[str] = []
-        if crawl_hits:
-            print(ui.colored("\n🕸️  开始深度爬取网页正文...", ui.CYAN))
-
-            def fetch_hit_content(hit: SearchHit) -> str | None:
-                res = fetch(hit.url, timeout=8.0)
-                if res.ok:
-                    # 截取前 3000 字，避免 token 超出限制
-                    return f"【{hit.title}】\n来源: {hit.url}\n正文：{res.text[:3000]}"
-                return None
-
-            try:
-                with ThreadPoolExecutor(max_workers=3) as pool:
-                    futures = {pool.submit(fetch_hit_content, hit): hit for hit in crawl_hits}
-                    for future in as_completed(futures):
-                        hit = futures[future]
-                        try:
-                            content = future.result()
-                        except Exception as exc:
-                            # 单个站点异常不能中断整体流程
-                            ui.warn(
-                                f"  ⚠️ [爬取失败] {domain_of(hit.url)} - "
-                                f"{type(exc).__name__}: {exc}，使用搜索摘要替代"
-                            )
-                            continue
-                        if content:
-                            ui.success(
-                                f"  ✅ [爬取成功] {domain_of(hit.url)} - {hit.title[:20]}..."
-                            )
-                            fetched_contexts.append(content)
-                        else:
-                            ui.warn(
-                                f"  ⚠️ [爬取失败] {domain_of(hit.url)} - 使用搜索摘要替代"
-                            )
-            except Exception as exc:
-                # 线程池创建 / 调度失败等极端情况，同样降级使用摘要
-                ui.warn(
-                    f"  ⚠️ [爬取异常] {type(exc).__name__}: {exc}，将使用搜索摘要作答。"
-                )
-
-        if not crawl_hits:
-            ui.info("  💡 前 3 条均为摘要优先站点，已跳过全部正文抓取，直接使用 Tavily 摘要。")
-        elif not fetched_contexts:
-            ui.warn("  ⚠️ 正文爬取全部失败，将降级使用搜索引擎摘要作答。")
-        # ==========================================================
-
-        try:
-            answer = self._answer_with_results(
-                user_message,
-                plan,
-                hits,
-                fetched_contexts,
-                skipped_fetches=len(summary_only_hits),
-            )
-        except Exception as exc:
-            self.session.add("assistant", reply)
-            ui.error(f"⚠️  [回答生成失败] {type(exc).__name__}: {exc}")
-            return reply
-
-        if not answer.strip():
-            self.session.add("assistant", reply)
-            return reply
+        # 第二轮：检查是否需要补充搜索
+        need_search_match = re.search(r"\[Need More Search:\s*(.+?)\]", answer)
+        if need_search_match:
+            new_query = need_search_match.group(1).strip()
+            print(ui.colored(f"\n🔄 [多轮规划触发] Agent 认为信息不足，自动发起补充搜索：{new_query}", ui.YELLOW, bold=True))
+            
+            # 构造补充搜索的 plan
+            supplement_plan = {
+                "goal": f"补充搜索：{new_query}",
+                "targets": plan.get("targets", []),
+                "keywords": [new_query],
+                "time_range": plan.get("time_range", ""),
+                "max_results": 5
+            }
+            new_hits = self._run_plan(supplement_plan)
+            
+            if new_hits:
+                # 合并新旧结果（去重）
+                all_hits = hits + new_hits
+                unique_hits = []
+                seen_urls = set()
+                for h in all_hits:
+                    norm_url = self._normalize_url(h.url)
+                    if norm_url not in seen_urls:
+                        seen_urls.add(norm_url)
+                        unique_hits.append(h)
+                
+                # 清理掉指令标记，重新生成最终回答
+                clean_answer = re.sub(r"\[Need More Search:\s*(.+?)\]", "", answer).strip()
+                final_prompt = f"之前的回答草稿：\n{clean_answer}\n\n请结合最新的补充搜索结果，输出最终的完整回答。"
+                answer = self._process_and_answer(user_message, plan, unique_hits, extra_instruction=final_prompt)
+            else:
+                answer = re.sub(r"\[Need More Search:\s*(.+?)\]", "", answer).strip()
 
         self.session.add("assistant", answer)
         return answer
 
+    def _process_and_answer(self, user_message: str, plan: dict, hits: list, extra_instruction: str = "") -> str:
+        print(ui.colored("\n🕸️  开始深度爬取网页正文...", ui.CYAN))
+        top_hits = hits[:3]
+        
+        def fetch_hit_content(hit):
+            # 打印显式的工具调用 trace
+            print(ui.colored(f"\n[Tool Call] -> web_fetch", ui.YELLOW))
+            print(f"  URL: {hit.url}")
+            res = fetch(hit.url, timeout=8.0)
+            if res.ok:
+                print(ui.colored(f"[Tool Result] <- web_fetch: 200 OK ({len(res.text)} chars)", ui.GREEN))
+                return f"【{hit.title}】\n来源: {hit.url}\n正文：{res.text[:3000]}"
+            print(ui.colored(f"[Tool Result] <- web_fetch: ERROR ({res.error})", ui.RED))
+            return None
+
+        fetched_contexts = []
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = {pool.submit(fetch_hit_content, hit): hit for hit in top_hits}
+            for future in as_completed(futures):
+                content = future.result()
+                if content:
+                    fetched_contexts.append(content)
+
+        return self._answer_with_results(user_message, plan, hits, fetched_contexts, extra_instruction)
+
     def _answer_with_results(
-        self,
-        user_message: str,
-        plan: dict,
-        hits: list[SearchHit],
-        fetched_contexts: list[str],
-        skipped_fetches: int = 0,
+        self, user_message: str, plan: dict, hits: list[SearchHit], fetched_contexts: list[str], extra_instruction: str = ""
     ) -> str:
-        """把真实的网页正文作为上下文交给模型，生成自然语言回答（Markdown格式）。"""
         goal = plan.get("goal")
         parts = [f"用户的问题：{user_message}"]
         if isinstance(goal, str) and goal.strip():
             parts.append(f"调研目标：{goal.strip()}")
 
-        # 1. 插入真实抓取到的网页正文；权威媒体则直接使用 Tavily 摘要
         if fetched_contexts:
             parts.append("以下是从部分网页中抓取到的真实正文内容：\n\n" + "\n\n".join(fetched_contexts))
             parts.append("请优先基于上述正文内容回答。")
-            if skipped_fetches:
-                parts.append(
-                    f"另有 {skipped_fetches} 条权威媒体结果因反爬限制跳过了正文抓取，"
-                    "请直接使用下方检索结果中的摘要。"
-                )
-        elif skipped_fetches:
-            parts.append(
-                f"{skipped_fetches} 条权威媒体结果因反爬限制跳过了正文抓取，"
-                "以下直接使用搜索引擎摘要："
-            )
         else:
             parts.append("未成功抓取到网页正文，以下提供搜索引擎摘要：")
 
-        # 2. 兜底提供所有搜索结果的列表，方便模型标注来源
         parts.append(
             f"\n以下是全部 {len(hits)} 条检索结果（请根据序号进行来源标注）：\n"
             f"{self._format_results(hits)}"
         )
         
-        parts.append(
-            "\n\n请综合以上信息回答问题，并**使用 Markdown 表格或列表排版**，以便于阅读。"
-        )
+        if extra_instruction:
+            parts.append(f"\n\n【重要提示】\n{extra_instruction}")
+
+        parts.append("\n\n请综合以上信息回答问题，并**使用 Markdown 表格或列表排版**，以便于阅读。")
 
         return self.llm.complete(
             [
@@ -250,7 +211,6 @@ class SimpleAgent:
 
     @staticmethod
     def _format_results(hits: list[SearchHit], limit: int = 30, snippet: int = 300) -> str:
-        """把检索结果格式化成带序号、可标注来源的纯文本上下文。"""
         blocks: list[str] = []
         for index, hit in enumerate(hits[:limit], 1):
             content = re.sub(r"\s+", " ", hit.content).strip()
@@ -427,6 +387,12 @@ class SimpleAgent:
         failures = 0
 
         ui.warn("⏳ 规划完成，正在准备检索任务...")
+        
+        # 打印显式的 web_search 工具调用 trace
+        print(ui.colored(f"\n[Tool Call] -> web_search", ui.YELLOW))
+        print(f"  Queries: {queries}")
+        print(f"  Max Results: {max_results}")
+        
         print(
             ui.colored(
                 f"🔍 正在并发检索 {len(queries)} 条查询（目标网站 {len(targets)} 个）...",
@@ -473,6 +439,10 @@ class SimpleAgent:
         ordered = sorted(unique.values(), key=rank_key)
         ordered, near_removed = self._dedupe_near_titles(ordered)
         print()
+        
+        # 打印显式的 web_search 结果 trace
+        print(ui.colored(f"[Tool Result] <- web_search: {len(ordered)} results", ui.GREEN))
+        
         ui.success(
             f"✅ 去重后共 {len(ordered)} 条结果（近似标题合并 {near_removed} 条）"
             "，按相关性排序、权威来源小幅加权"

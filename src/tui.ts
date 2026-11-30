@@ -955,7 +955,11 @@ const ANSWER_SYSTEM_PROMPT = `你是一名严谨的调研分析助手。
 要求：
 - 只输出自然语言答案，不要输出 JSON，也不要复述采集计划；
 - 优先使用检索结果中的事实，关键结论后用 [序号] 标注来源；
-- 如果检索结果不足以回答问题，请如实说明哪些信息缺失，不要编造。`;
+- 如果检索结果不足以回答问题，请如实说明哪些信息缺失，不要编造。
+如果你觉得当前搜索结果不足以回答问题，请务必在回答的最后一行输出：[Need More Search: 你的新搜索词]。如果你觉得信息充足，请忽略此指令。`;
+
+/** 「Need More Search」触发后，最多再补充检索的轮数，避免无限循环。 */
+const MAX_FOLLOW_UP_ROUNDS = 2;
 
 // ===========================================================================
 // SimpleAgent：理解需求 -> 生成采集计划 -> 执行采集 -> 深度阅读作答
@@ -1019,51 +1023,136 @@ class SimpleAgent {
     }
 
     const plan = parsePlan(reply);
-    const hits = await this.runPlan(plan);
+    let hits = await this.runPlan(plan);
 
     if (!hits.length) {
       this.session.add("assistant", reply);
       return reply;
     }
 
-    // ==== 深度爬取正文：取前 3 条，避免请求过多导致卡顿 ====
-    info("\n🕸️  开始深度爬取网页正文...");
-    const topHits = hits.slice(0, 3);
-    const fetchedContexts: string[] = [];
+    let answer = "";
+    // 下一轮只需要重新抓取「补充搜索」新增的结果，避免重复请求旧网页。
+    let pendingHits = hits;
 
-    const fetched = await Promise.all(
-      topHits.map(async (hit) => ({ hit, result: await fetchPage(hit.url, 8000) })),
-    );
-    for (const { hit, result } of fetched) {
-      if (fetchOk(result)) {
-        // 截取前 3000 字，避免超出 token 限制
-        fetchedContexts.push(`【${hit.title}】\n来源: ${hit.url}\n正文：${result.text.slice(0, 3000)}`);
-        success(`  ✅ [爬取成功] ${domainOf(hit.url)} - ${hit.title.slice(0, 20)}...`);
-      } else {
-        warn(`  ⚠️ [爬取失败] ${domainOf(hit.url)} - 使用搜索摘要替代 (${result.error})`);
+    for (let round = 0; round <= MAX_FOLLOW_UP_ROUNDS; round += 1) {
+      // ==== 深度爬取正文：取前 3 条，避免请求过多导致卡顿 ====
+      info("\n🕸️  开始深度爬取网页正文...");
+      const topHits = pendingHits.slice(0, 3);
+      const fetchedContexts: string[] = [];
+
+      const fetched = await Promise.all(
+        topHits.map(async (hit) => ({ hit, result: await fetchPage(hit.url, 8000) })),
+      );
+      for (const { hit, result } of fetched) {
+        if (fetchOk(result)) {
+          console.log(colored(`\n[Tool Call] -> web_fetch`, BRIGHT_YELLOW, true));
+          console.log(`  URL: ${hit.url}`);
+          console.log(colored(`[Tool Result] <- web_fetch: 200 OK (${result.text.length} chars)`, BRIGHT_GREEN));
+          // 截取前 3000 字，避免超出 token 限制
+          fetchedContexts.push(`【${hit.title}】\n来源: ${hit.url}\n正文：${result.text.slice(0, 3000)}`);
+          success(`  ✅ [爬取成功] ${domainOf(hit.url)} - ${hit.title.slice(0, 20)}...`);
+        } else {
+          console.log(colored(`\n[Tool Call] -> web_fetch`, BRIGHT_YELLOW, true));
+          console.log(`  URL: ${hit.url}`);
+          console.log(colored(`[Tool Result] <- web_fetch: ERROR (${result.error})`, BRIGHT_RED));
+          warn(`  ⚠️ [爬取失败] ${domainOf(hit.url)} - 使用搜索摘要替代 (${result.error})`);
+        }
+      }
+
+      if (!fetchedContexts.length) {
+        warn("  ⚠️  正文爬取全部失败，将降级使用搜索引擎摘要作答。");
+      }
+
+      try {
+        answer = await this.answerWithResults(userMessage, plan, hits, fetchedContexts);
+      } catch (exc) {
+        this.session.add("assistant", reply);
+        error(`⚠️  [回答生成失败] ${describeError(exc)}`);
+        return reply;
+      }
+
+      if (!answer.trim()) {
+        this.session.add("assistant", reply);
+        return reply;
+      }
+
+      // ==== 多轮工具调用：模型认为信息不足时自动补充搜索 ====
+      const needSearchMatch = /\[Need More Search:\s*(.+?)\]/.exec(answer);
+      if (!needSearchMatch || round >= MAX_FOLLOW_UP_ROUNDS) break;
+
+      const newQuery = needSearchMatch[1].trim();
+      if (!newQuery) break;
+
+      console.log(
+        colored(
+          `\n🔄 [多轮规划触发] Agent 认为信息不足，自动发起补充搜索：${newQuery}`,
+          BRIGHT_YELLOW,
+          true,
+        ),
+      );
+
+      const freshHits = await this.supplementalSearch(newQuery, hits);
+      if (!freshHits.length) {
+        warn("  ⚠️  补充搜索没有返回新的有效结果，直接使用当前答案。");
+        break;
+      }
+
+      hits = [...freshHits, ...hits];
+      pendingHits = freshHits;
+    }
+
+    // 去掉模型可能残留的「需要补充搜索」标记，避免展示给用户。
+    const finalAnswer = answer.replace(/\[Need More Search:\s*.+?\]/g, "").trim() || answer;
+    this.session.add("assistant", finalAnswer);
+    return finalAnswer;
+  }
+
+  /** 多轮问答时按模型给出的新搜索词补检索，并过滤无效 / 重复结果。 */
+  private async supplementalSearch(query: string, existing: SearchHit[]): Promise<SearchHit[]> {
+    let searcher = this.searcher;
+    if (!searcher) {
+      try {
+        searcher = new TavilySearcher();
+      } catch (exc) {
+        warn(`⚠️  [补充检索跳过] ${describeError(exc)}`);
+        return [];
       }
     }
 
-    if (!fetchedContexts.length) {
-      warn("  ⚠️  正文爬取全部失败，将降级使用搜索引擎摘要作答。");
-    }
+    console.log(colored(`\n[Tool Call] -> web_search`, BRIGHT_YELLOW, true));
+    console.log(`  Query: ${query}`);
 
-    let answer: string;
+    let results: SearchHit[];
     try {
-      answer = await this.answerWithResults(userMessage, plan, hits, fetchedContexts);
+      results = await searcher.search(query, 10);
     } catch (exc) {
-      this.session.add("assistant", reply);
-      error(`⚠️  [回答生成失败] ${describeError(exc)}`);
-      return reply;
+      console.log(colored(`[Tool Result] <- web_search: ERROR (${describeError(exc)})`, BRIGHT_RED));
+      return [];
+    }
+    console.log(colored(`[Tool Result] <- web_search: ${results.length} results`, BRIGHT_GREEN));
+
+    const knownUrls = new Set(existing.map((hit) => normalizeUrl(hit.url)));
+    const knownTitles = new Set(existing.map((hit) => titleKey(hit.title)).filter(Boolean));
+
+    const fresh: SearchHit[] = [];
+    for (const hit of results) {
+      if (isBlocked(domainOf(hit.url)) || isListingPage(hit.url)) continue;
+      const urlKey = normalizeUrl(hit.url);
+      const tKey = titleKey(hit.title);
+      if (knownUrls.has(urlKey) || (tKey && knownTitles.has(tKey))) continue;
+      knownUrls.add(urlKey);
+      if (tKey) knownTitles.add(tKey);
+      fresh.push(hit);
     }
 
-    if (!answer.trim()) {
-      this.session.add("assistant", reply);
-      return reply;
-    }
-
-    this.session.add("assistant", answer);
-    return answer;
+    // 与 runPlan 保持一致：权威来源小幅加权。
+    return fresh.sort((a, b) => {
+      const weightA = sourceWeight(domainOf(a.url));
+      const weightB = sourceWeight(domainOf(b.url));
+      const adjustedA = a.score + (weightA === 0 ? 0.08 : 0);
+      const adjustedB = b.score + (weightB === 0 ? 0.08 : 0);
+      return adjustedB - adjustedA || weightA - weightB;
+    });
   }
 
   /** 把真实网页正文作为上下文交给模型，生成 Markdown 格式回答。 */
@@ -1167,6 +1256,10 @@ class SimpleAgent {
     let failures = 0;
 
     warn("⏳ 规划完成，正在准备检索任务...");
+    // === 新增：打印显式的工具调用 trace ===
+    console.log(colored(`\n[Tool Call] -> web_search`, BRIGHT_YELLOW, true));
+    console.log(`  Queries: [${queries.join(", ")}]`);
+    console.log(`  Max Results: ${maxResults}`);
     console.log(
       colored(
         `🔍 正在并发检索 ${queries.length} 条查询（目标网站 ${targets.length} 个）...`,
@@ -1228,6 +1321,7 @@ class SimpleAgent {
     if (kept.length > 20) console.log(`  ... 其余 ${kept.length - 20} 条略`);
     console.log(colored("✅ 采集计划执行完毕。", BRIGHT_GREEN, true));
     console.log(colored("═".repeat(56), CYAN));
+    console.log(colored(`[Tool Result] <- web_search: ${kept.length} results`, BRIGHT_GREEN));
     return kept;
   }
 }
