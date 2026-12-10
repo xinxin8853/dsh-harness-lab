@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# dsh —— harness-bench Runner 入口。
+# 优先运行编译产物 dist/cli.js；没有编译时用 ts-node 直接跑源码。
+set -euo pipefail
+
+# 解析符号链接：npm link / 全局安装时 bin/dsh 是链接，不能直接按链接位置取根目录。
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  case "$SOURCE" in
+    /*) ;;
+    *) SOURCE="$DIR/$SOURCE" ;;
+  esac
+done
+ROOT="$(cd "$(dirname "$SOURCE")/.." && pwd)"
+
+if [ -f "$ROOT/dist/cli.js" ]; then
+  exec node "$ROOT/dist/cli.js" "$@"
+fi
+
+if [ -d "$ROOT/node_modules/ts-node" ]; then
+  # tsconfig 使用 NodeNext，直接 register 会被 Node 当成 ESM；
+  # 这里强制按 CommonJS 转译，源码里的无扩展名相对导入才能正确解析。
+  export TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}'
+  exec node -r "$ROOT/node_modules/ts-node/register" "$ROOT/src/cli.ts" "$@"
+fi
+
+echo "dsh: 找不到 dist/cli.js，也没有安装 ts-node。请先执行 npm install && npm run build。" >&2
+exit 1

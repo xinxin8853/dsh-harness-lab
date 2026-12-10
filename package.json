@@ -3,9 +3,14 @@
   "version": "1.0.0",
   "description": "",
   "main": "index.js",
+  "bin": {
+    "dsh": "./src/cli.ts"
+  },
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
-    "tui": "ts-node src/tui.ts"
+    "build": "tsc",
+    "tui": "ts-node src/tui.ts",
+    "dsh": "ts-node --compiler-options '{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' src/cli.ts"
   },
   "keywords": [],
   "author": "",
