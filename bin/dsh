@@ -15,23 +15,26 @@ while [ -L "$SOURCE" ]; do
 done
 ROOT="$(cd "$(dirname "$SOURCE")/.." && pwd)"
 
-# 让 Node 的全局 fetch / http(s) 客户端读取 HTTP_PROXY / HTTPS_PROXY / NO_PROXY。
-# NODE_EXTRA_CA_CERTS 由 Node 在启动时读取，随环境变量自动继承。
-NODE_FLAGS=()
-if node --help 2>&1 | grep -q -- --use-env-proxy; then
-  NODE_FLAGS+=(--use-env-proxy)
-  export DSH_ENV_PROXY=1
+# 透传代理 / CA 环境给子进程：
+# - HTTP_PROXY / HTTPS_PROXY / NO_PROXY / NODE_EXTRA_CA_CERTS 默认随环境继承；
+# - NODE_USE_ENV_PROXY=1 供支持该变量的 Node 版本和子进程使用；
+# - preload.cjs 接管 undici 全局 dispatcher；TLS 校验保持开启，自动信任 NODE_EXTRA_CA_CERTS。
+export NODE_USE_ENV_PROXY=1
+PRELOAD="$ROOT/src/preload.cjs"
+
+if [ -n "${NODE_EXTRA_CA_CERTS:-}" ]; then
+  echo "[dsh] 继承 NODE_EXTRA_CA_CERTS=$NODE_EXTRA_CA_CERTS" >&2
 fi
 
 if [ -f "$ROOT/dist/cli.js" ]; then
-  exec node "${NODE_FLAGS[@]}" "$ROOT/dist/cli.js" "$@"
+  exec node -r "$PRELOAD" "$ROOT/dist/cli.js" "$@"
 fi
 
 if [ -d "$ROOT/node_modules/ts-node" ]; then
   # tsconfig 使用 NodeNext，直接 register 会被 Node 当成 ESM；
   # 这里强制按 CommonJS 转译，源码里的无扩展名相对导入才能正确解析。
   export TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}'
-  exec node "${NODE_FLAGS[@]}" -r "$ROOT/node_modules/ts-node/register" "$ROOT/src/cli.ts" "$@"
+  exec node -r "$PRELOAD" -r "$ROOT/node_modules/ts-node/register" "$ROOT/src/cli.ts" "$@"
 fi
 
 echo "dsh: 找不到 dist/cli.js，也没有安装 ts-node。请先执行 npm install && npm run build。" >&2

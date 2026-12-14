@@ -9,8 +9,8 @@
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "build": "tsc",
-    "tui": "NODE_OPTIONS=--use-env-proxy DSH_ENV_PROXY=1 ts-node src/tui.ts",
-    "dsh": "NODE_OPTIONS=--use-env-proxy DSH_ENV_PROXY=1 ts-node --compiler-options '{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' src/cli.ts"
+    "tui": "NODE_USE_ENV_PROXY=1 NODE_OPTIONS=--require=./src/preload.cjs ts-node src/tui.ts",
+    "dsh": "NODE_USE_ENV_PROXY=1 NODE_OPTIONS=--require=./src/preload.cjs ts-node --compiler-options '{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' src/cli.ts"
   },
   "keywords": [],
   "author": "",
@@ -21,6 +21,7 @@
     "typescript": "^5.9.3"
   },
   "dependencies": {
-    "axios": "^1.21.0"
+    "axios": "^1.21.0",
+    "undici": "^6.29.2"
   }
 }
