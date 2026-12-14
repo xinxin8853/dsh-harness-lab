@@ -15,15 +15,23 @@ while [ -L "$SOURCE" ]; do
 done
 ROOT="$(cd "$(dirname "$SOURCE")/.." && pwd)"
 
+# 让 Node 的全局 fetch / http(s) 客户端读取 HTTP_PROXY / HTTPS_PROXY / NO_PROXY。
+# NODE_EXTRA_CA_CERTS 由 Node 在启动时读取，随环境变量自动继承。
+NODE_FLAGS=()
+if node --help 2>&1 | grep -q -- --use-env-proxy; then
+  NODE_FLAGS+=(--use-env-proxy)
+  export DSH_ENV_PROXY=1
+fi
+
 if [ -f "$ROOT/dist/cli.js" ]; then
-  exec node "$ROOT/dist/cli.js" "$@"
+  exec node "${NODE_FLAGS[@]}" "$ROOT/dist/cli.js" "$@"
 fi
 
 if [ -d "$ROOT/node_modules/ts-node" ]; then
   # tsconfig 使用 NodeNext，直接 register 会被 Node 当成 ESM；
   # 这里强制按 CommonJS 转译，源码里的无扩展名相对导入才能正确解析。
   export TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}'
-  exec node -r "$ROOT/node_modules/ts-node/register" "$ROOT/src/cli.ts" "$@"
+  exec node "${NODE_FLAGS[@]}" -r "$ROOT/node_modules/ts-node/register" "$ROOT/src/cli.ts" "$@"
 fi
 
 echo "dsh: 找不到 dist/cli.js，也没有安装 ts-node。请先执行 npm install && npm run build。" >&2

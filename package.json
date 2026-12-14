@@ -9,8 +9,8 @@
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "build": "tsc",
-    "tui": "ts-node src/tui.ts",
-    "dsh": "ts-node --compiler-options '{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' src/cli.ts"
+    "tui": "NODE_OPTIONS=--use-env-proxy DSH_ENV_PROXY=1 ts-node src/tui.ts",
+    "dsh": "NODE_OPTIONS=--use-env-proxy DSH_ENV_PROXY=1 ts-node --compiler-options '{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' src/cli.ts"
   },
   "keywords": [],
   "author": "",

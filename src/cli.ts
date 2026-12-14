@@ -1,5 +1,5 @@
 #!/bin/sh
-//bin/true; SELF=$(readlink -f "$0"); ROOT=$(CDPATH= cd -- "$(dirname -- "$SELF")/.." && pwd); [ -x "$ROOT/node_modules/.bin/ts-node" ] || { echo "dsh: run 'npm install' in $ROOT first" >&2; exit 1; }; exec "$ROOT/node_modules/.bin/ts-node" --transpile-only --skip-project --compiler-options '{"module":"CommonJS","moduleResolution":"Node","esModuleInterop":true,"target":"ES2022"}' "$SELF" "$@"
+//bin/true; SELF=$(readlink -f "$0"); ROOT=$(CDPATH= cd -- "$(dirname -- "$SELF")/.." && pwd); [ -x "$ROOT/node_modules/.bin/ts-node" ] || { echo "dsh: run 'npm install' in $ROOT first" >&2; exit 1; }; if node --help 2>&1 | grep -q -- --use-env-proxy; then export NODE_OPTIONS="--use-env-proxy${NODE_OPTIONS:+ $NODE_OPTIONS}" DSH_ENV_PROXY=1; fi; exec "$ROOT/node_modules/.bin/ts-node" --transpile-only --skip-project --compiler-options '{"module":"CommonJS","moduleResolution":"Node","esModuleInterop":true,"target":"ES2022"}' "$SELF" "$@"
 
 /**
  * cli.ts —— harness-bench Runner 入口（程序名 dsh）。
@@ -18,6 +18,7 @@
  *   6. 成功以状态码 0 退出，失败以非零状态码退出。
  */
 
+import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, relative, resolve } from "node:path";
@@ -816,10 +817,112 @@ function dumpDiagnostics(
 }
 
 // ===========================================================================
+// 代理环境：Node 的 --use-env-proxy 让全局 fetch 读取 HTTP_PROXY/HTTPS_PROXY
+// ===========================================================================
+
+const PROXY_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+];
+
+function envProxyActive(): boolean {
+  return (
+    process.env.DSH_ENV_PROXY === "1" ||
+    process.execArgv.includes("--use-env-proxy") ||
+    /(^|\s)--use-env-proxy(\s|$)/.test(process.env.NODE_OPTIONS ?? "")
+  );
+}
+
+/** 只打印协议 + 主机，避免把代理 URL 里的用户名/密码写进日志。 */
+function describeProxyValue(value: string | undefined): string {
+  if (!value) return "off";
+  try {
+    const url = new URL(value);
+    return `on (${url.protocol}//${url.host})`;
+  } catch {
+    return "on";
+  }
+}
+
+/** 用子进程确认代理变量确实被继承（Runner 要求检查子进程环境）。 */
+function probeChildProxyEnv(): string {
+  const keys = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS"];
+  try {
+    const script = `const keys=${JSON.stringify(keys)};console.log(keys.filter((k)=>process.env[k]).join(","))`;
+    const out = execFileSync(process.execPath, ["-e", script], {
+      env: process.env,
+      encoding: "utf8",
+      timeout: 5000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || "(none)";
+  } catch (exc) {
+    return `check failed: ${describeError(exc)}`;
+  }
+}
+
+/**
+ * 如果 Runner 直接以 `node dist/cli.js` 启动，参数里没有 --use-env-proxy，
+ * 这里带 flag 重新执行一次，确保所有 fetch 都走代理。
+ */
+function ensureEnvProxy(): void {
+  const hasProxy = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"].some(
+    (key) => Boolean(process.env[key]),
+  );
+  if (!hasProxy || envProxyActive()) return;
+
+  const script = process.argv[1];
+  if (!script) return;
+  const probe = spawnSync(process.execPath, ["--use-env-proxy", "-e", "0"], {
+    stdio: "ignore",
+    timeout: 5000,
+  });
+  if (probe.status !== 0) return;
+
+  process.stderr.write("[dsh] 检测到代理环境变量，正在用 --use-env-proxy 重新启动。\n");
+  const child = spawnSync(
+    process.execPath,
+    ["--use-env-proxy", ...process.execArgv, script, ...process.argv.slice(2)],
+    { stdio: "inherit", env: { ...process.env, DSH_ENV_PROXY: "1" } },
+  );
+  process.exit(child.status ?? 0);
+}
+
+function reportProxyConfig(): void {
+  const parts = PROXY_KEYS.map((key) => `${key}=${describeProxyValue(process.env[key])}`);
+  process.stderr.write(`[dsh] 代理环境: ${parts.join(" ")}\n`);
+  process.stderr.write(
+    `[dsh] 代理模式: ${envProxyActive() ? "enabled (--use-env-proxy)" : "disabled"}\n`,
+  );
+  process.stderr.write(`[dsh] 子进程环境检查: ${probeChildProxyEnv()}\n`);
+
+  const hasProxy = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"].some(
+    (key) => Boolean(process.env[key]),
+  );
+  process.stderr.write(
+    `[dsh] 代理生效: ${
+      hasProxy
+        ? envProxyActive()
+          ? "yes"
+          : "no (缺少 --use-env-proxy，请求可能绕过代理)"
+        : "no (未设置 HTTP_PROXY/HTTPS_PROXY)"
+    }\n`,
+  );
+}
+
+// ===========================================================================
 // 主流程
 // ===========================================================================
 
 async function run(): Promise<number> {
+  // 必须在任何 fetch 之前完成：必要时带 --use-env-proxy 重启自身。
+  ensureEnvProxy();
+  reportProxyConfig();
+
   let args: CliArgs;
   try {
     args = parseArgs(process.argv.slice(2));

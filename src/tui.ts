@@ -206,6 +206,9 @@ export function describeError(exc: unknown): string {
 /**
  * 网络抖动时自动重试一次。
  * 每次重试都重新创建超时信号，避免第一次尝试耗尽整个时间预算。
+ *
+ * 代理说明：HTTP_PROXY / HTTPS_PROXY 由 Node 的 --use-env-proxy 在运行时接管
+ * （见 cli.ts 的启动逻辑），这里保持使用全局 fetch，无需 ProxyAgent。
  */
 async function fetchWithRetry(
   label: string,
