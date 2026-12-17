@@ -45,22 +45,49 @@ class LLMClient:
         self.max_tokens = max_tokens
         self.json_mode = json_mode
 
-    def complete(self, messages: list[dict[str, str]]) -> str:
+    def complete(self, messages: list[dict[str, Any]]) -> str:
         """发送完整的消息列表，返回模型的文本回复。
 
         异常（网络错误、鉴权失败等）不在这里吞掉，交由调用方处理。
         """
+        return self.complete_message(messages)["content"]
+
+    def complete_message(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """标准 OpenAI Function Calling（非流式）。
+
+        返回 {"content": str, "tool_calls": list[dict]}。
+        """
         extra: dict[str, Any] = {}
         if self.json_mode:
             extra["response_format"] = {"type": "json_object"}
-        response: Any = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
+        if tools:
+            extra["tools"] = tools
+        if tool_choice is not None:
+            extra["tool_choice"] = tool_choice
+
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "stream": False,
             **extra,
-        )
-        return (response.choices[0].message.content or "").strip()
+        }
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+
+        response: Any = self.client.chat.completions.create(**kwargs)
+        message = response.choices[0].message
+        tool_calls: list[dict[str, Any]] = []
+        for call in message.tool_calls or []:
+            tool_calls.append(call.model_dump())
+        return {"content": (message.content or "").strip(), "tool_calls": tool_calls}
 
     def __repr__(self) -> str:
         return f"LLMClient(model={self.model!r})"

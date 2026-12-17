@@ -306,15 +306,27 @@ async function fetchHtmlWithSafeRedirects(
 // 类型定义
 // ===========================================================================
 
-type Role = "system" | "user" | "assistant";
+type Role = "system" | "user" | "assistant" | "tool";
 
 type TextPart = { type: "text"; text: string };
 type ImagePart = { type: "image_url"; image_url: { url: string } };
 type ContentPart = TextPart | ImagePart;
 
+interface ToolCall {
+  id?: string;
+  type?: string;
+  function?: {
+    name?: string;
+    arguments?: unknown;
+  };
+}
+
 interface ChatMessage {
   role: Role;
   content: string | ContentPart[];
+  tool_calls?: ToolCall[];
+  tool_call_id?: string;
+  name?: string;
 }
 
 interface SearchHit {
@@ -411,7 +423,12 @@ interface DeepSeekOptions {
 }
 
 interface ChatCompletionResponse {
-  choices?: Array<{ message?: { content?: string | null } }>;
+  choices?: Array<{
+    message?: {
+      content?: string | null;
+      tool_calls?: ToolCall[];
+    };
+  }>;
 }
 
 class DeepSeekClient {
@@ -449,12 +466,33 @@ class DeepSeekClient {
     messages: ChatMessage[],
     options: { temperature?: number; maxTokens?: number; timeoutMs?: number } = {},
   ): Promise<string> {
+    const response = await this.completeMessage(messages, options);
+    return response.content;
+  }
+
+  /**
+   * 标准 OpenAI Chat Completions（非流式、支持 Function Calling）。
+   * 返回 assistant message 的 content 与 tool_calls。
+   */
+  async completeMessage(
+    messages: ChatMessage[],
+    options: {
+      temperature?: number;
+      maxTokens?: number;
+      timeoutMs?: number;
+      tools?: unknown[];
+      toolChoice?: unknown;
+    } = {},
+  ): Promise<{ content: string; tool_calls: ToolCall[] }> {
     const payload: Record<string, unknown> = {
       model: this.model,
       messages,
       temperature: options.temperature ?? this.temperature,
       max_tokens: options.maxTokens ?? this.maxTokens,
+      stream: false,
     };
+    if (options.tools?.length) payload.tools = options.tools;
+    if (options.toolChoice !== undefined) payload.tool_choice = options.toolChoice;
     if (this.jsonMode) payload.response_format = { type: "json_object" };
 
     const response = await fetchWithRetry("模型服务 ", this.endpoint(), () => ({
@@ -474,7 +512,11 @@ class DeepSeekClient {
     }
 
     const data = (await response.json()) as ChatCompletionResponse;
-    return (data.choices?.[0]?.message?.content ?? "").trim();
+    const message = data.choices?.[0]?.message;
+    return {
+      content: (message?.content ?? "").trim(),
+      tool_calls: Array.isArray(message?.tool_calls) ? message.tool_calls : [],
+    };
   }
 }
 
@@ -1570,50 +1612,6 @@ const TODAY = new Intl.DateTimeFormat("zh-CN", {
   day: "2-digit",
 }).format(new Date());
 
-const SYSTEM_PROMPT = `你是一名网络信息采集规划专家。今天是 ${TODAY}。
-用户会用模糊的自然语言提出调研需求，你需要把它转化为可以直接执行的 JSON 采集计划。
-
-请先用一段话总结你的采集计划，然后再输出 JSON 格式的计划。
-总结要用自然、连贯的中文说清楚：打算查什么、去哪些来源查、关注什么时间范围。
-JSON 必须放在总结之后、作为回复的最后一部分，并用 \`\`\`json 代码块包裹。
-不要输出除「一段总结」和「JSON 计划」之外的内容。
-
-关键词要求：
-- 给出 4-6 个互补的检索关键词，覆盖题目的每个小问；
-- 关键词要具体：带上实体名、年份、地区、指标或名单类型，避免「最新消息」这类空泛后缀；
-- 中英文来源都要考虑，必要时给出英文关键词；
-- 人名、品牌名等专有名词用英文双引号包裹，避免搜索引擎自动纠错；只给短专有名词加引号，不要把整句或长短语包起来；
-- 题目带索引图 / 截图附件时，先读出图中的实体名、年份或机构名，再用这些词检索；
-- 涉及上市公司财报、业绩时，加入「公司名 + 股票代码 + 公告类型」等关键词，优先检索官方公告全文。
-
-JSON 格式：
-{
-  "goal": "本次调研要回答的核心问题",
-  "targets": ["要检索的目标网站或信息来源"],
-  "keywords": ["检索关键词"],
-  "time_range": "时间范围，例如 最近7天",
-  "max_results": 12
-}`;
-
-const ANSWER_SYSTEM_PROMPT = `你是一名严谨、细致的调研分析助手。今天是 ${TODAY}。
-用户会提出一个问题，同时你会拿到一次网络检索的结果（标题、URL、摘要，以及部分网页的正文内容）。
-请基于这些检索结果，用自然、连贯的中文直接回答用户的问题。
-
-要求：
-- 先用自然语言直接作答，逐条覆盖题目的每个小问；明确给出数据、日期、名单、排名和结论，不要只给泛泛摘要；
-- 优先使用检索结果中的事实，关键结论后用 [序号] 标注来源；
-- 数字、日期、人名、机构名必须与原文一致；不同来源冲突时说明差异，不要自行取整或推算；
-- 如果检索结果能确认事件和大致时间、但缺少某个精确时刻或数字，而这是公开的知名事件，可以用你已有的可靠知识补充，并注明「据公开资料」；完全不确定时不要编造。
-- 如果你在已有的正文和摘要中找不到明确的数据、日期或名单，你必须使用 [Need More Search: 关键词] 发起补充搜索，不要试图自己推理或编造。
-- 补搜标记请单独占一行，格式为：[Need More Search: 关键词]。
-- 如果你抓取到的网页正文为空，或者提示“未找到信息”，请立刻使用 [Need More Search: 新的关键词] 发起补充搜索，去换其他权威媒体源（如百度百科、新闻网站）交叉验证。绝不允许在只抓取一次失败后就给出“没找到”的结论！
-- 如果题目询问某个人物的学历、履历或身份：先锁定最可能的候选人姓名，再必须补搜「姓名 + 学历 / 毕业院校」，即使不能完全确认，也要在答案中给出候选人的公开学历信息。
-- 如果题目问「最早提出者 / 首创者 / 创始人」，优先检索这些称谓，并注意文中出现的昵称、代称，补搜其全名并核实公开学历背景。
-- 如果检索结果中出现多个「提出者 / 创始人」候选人，请分别列出姓名、学历与证据来源，并说明证据最强的一位，不要只选一个而遗漏其他候选人。
-- 如果关键数字只出现在财报 / 公告里，补搜时加上「财报 / 公告 / PDF」等关键词，系统会自动下载并解析 PDF。
-- 如果题目需要生成文件，请在回答末尾先用一行 [Save File: 文件名] 标明文件名，紧接着输出完整内容的代码块（如 csv 或 json）；代码块之外仍保留简明结论；
-- CSV 必须用英文逗号分隔、每行列数一致；不要用 Markdown 表格冒充 CSV。`;
-
 /**
  * Runner 模式下的文件产出协议。模型把要交付的文件追加在回答末尾，
  * CLI 负责落盘、生成 outputs 并写入 trace；TUI 模式不会附加这段指令。
@@ -1635,8 +1633,85 @@ const FILE_OUTPUT_INSTRUCTION = `文件产出要求：
 - 不需要生成文件时，不要输出 [Save File: ...]。
 - 代码块之外可以写自然语言说明，但不要把文件内容再重复一遍。`;
 
-/** 「Need More Search」触发后最多补检索 3 轮，给 Agent 留足深入搜索的机会。 */
-const MAX_FOLLOW_UP_ROUNDS = 3;
+/** 标准 Function Calling 模式的系统提示词；首次请求只包含它和用户原始 prompt。 */
+const TOOL_SYSTEM_PROMPT = `你是一名严谨的网络调研助手。今天是 ${TODAY}。
+你可以调用以下工具：
+- web_search(query, max_results)：搜索互联网，返回标题、URL 和摘要。
+- web_fetch(url)：抓取指定网页的正文（支持 HTML 和 PDF）。
+
+工作方式：
+1. 回答需要外部事实、最新信息或原文核对的问题前，先调用 web_search。
+2. 如果摘要不足以确认细节，调用 web_fetch 打开权威来源原文；可以多轮搜索和抓取。
+3. 工具调用要克制：通常 1-3 次搜索加 1-3 次抓取即可；多次检索仍无结果时，必须基于已有信息给出最终答案，不要无限重试。
+4. 收集到足够信息后，不再调用工具，直接用中文给出最终答案。
+
+要求：
+- 完整覆盖题目的每个小问，给出明确的数字、日期、名单、排名和结论。
+- 关键结论后标注来源 URL。
+- 无法确认的信息如实说明，不要编造。
+- 如果题目要求生成文件，在最终回答中用 [Save File: 文件名] 标明文件名，并紧接着输出完整内容的代码块。`;
+
+/** OpenAI 标准 tools 定义。 */
+const TOOL_DEFINITIONS = [
+  {
+    type: "function",
+    function: {
+      name: "web_search",
+      description: "搜索互联网，返回标题、URL 和摘要列表",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "搜索关键词" },
+          max_results: {
+            type: "integer",
+            description: "返回结果数量（1-20，默认 10）",
+          },
+        },
+        required: ["query"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "web_fetch",
+      description: "抓取指定 URL 的网页正文（支持 HTML 和 PDF）",
+      parameters: {
+        type: "object",
+        properties: {
+          url: { type: "string", description: "要抓取的完整 URL" },
+        },
+        required: ["url"],
+      },
+    },
+  },
+];
+
+/** 某些模型会把工具调用以 DSML 文本形式放进 content；兼容解析为标准 tool_calls。 */
+function parseDsmlToolCalls(content: string): ToolCall[] {
+  if (!/<[｜|]{2}DSML[｜|]{2}\s*invoke/i.test(content)) return [];
+  const calls: ToolCall[] = [];
+  const invokeRe =
+    /<[｜|]{2}DSML[｜|]{2}\s*invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/[｜|]{2}DSML[｜|]{2}\s*invoke>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = invokeRe.exec(content)) !== null) {
+    const name = match[1];
+    const body = match[2];
+    const params: Record<string, string> = {};
+    const paramRe =
+      /<[｜|]{2}DSML[｜|]{2}\s*parameter\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/[｜|]{2}DSML[｜|]{2}\s*parameter>/gi;
+    let param: RegExpExecArray | null;
+    while ((param = paramRe.exec(body)) !== null) {
+      params[param[1]] = param[2].trim();
+    }
+    calls.push({
+      id: `dsml_${calls.length}`,
+      type: "function",
+      function: { name, arguments: JSON.stringify(params) },
+    });
+  }
+  return calls;
+}
 
 // ===========================================================================
 // SimpleAgent：理解需求 -> 生成采集计划 -> 执行采集 -> 深度阅读作答
@@ -1678,7 +1753,7 @@ export class SimpleAgent {
         jsonMode: options.jsonMode ?? false,
       });
     this.searcher = options.searcher;
-    this.systemPrompt = options.systemPrompt ?? SYSTEM_PROMPT;
+    this.systemPrompt = options.systemPrompt ?? TOOL_SYSTEM_PROMPT;
     this.fileOutputs = options.fileOutputs ?? false;
     this.onEvent = options.onEvent;
     this.session = new Session(this.systemPrompt);
@@ -1692,27 +1767,6 @@ export class SimpleAgent {
     } catch {
       // ignore
     }
-  }
-
-  /**
-   * Runner 预检会检查「模型链路」：即使命中快车道，也必须用本题凭据
-   * 经临时代理真实请求一次平台模型，否则预检会判定未验证模型链路。
-   */
-  private async verifyModelLink(userMessage: string): Promise<void> {
-    const started = Date.now();
-    const reply = await this.llm.complete(
-      [
-        {
-          role: "user",
-          content: `这是一次模型链路验证，请只回复 OK。\n题目：${userMessage.slice(0, 300)}`,
-        },
-      ],
-      { temperature: 0, maxTokens: 32, timeoutMs: 15_000 },
-    );
-    info(
-      `✅ 模型链路验证成功（${Date.now() - started}ms，回复：${reply.slice(0, 20) || "空"}）`,
-    );
-    netDebugLog(`MODEL_OK ${Date.now() - started}ms`);
   }
 
   private resolveSearcher(): Searcher {
@@ -1733,620 +1787,196 @@ export class SimpleAgent {
     ];
   }
 
-  /** 把用户输入转成采集计划并执行，再让模型基于检索结果作答。 */
-  async chat(userMessage: string): Promise<string> {
-    // Runner 的任务级检查需要尽早看到一次成功的平台模型请求；
-    // 不能等到图片下载 / 搜索之后。这里先做一次最小模型调用。
-    await this.verifyModelLink(userMessage);
-
-    // 题目可能带索引图 / 截图附件，优先转成多模态输入；不支持时自动退回纯文本。
-    const images = await loadImageAttachments(userMessage);
-    const messages = this.buildMessages(userMessage, images);
-    this.session.add("user", userMessage);
-
-    let reply: string;
+  /** 执行模型通过 Function Calling 发起的工具调用，返回给模型的文本结果。 */
+  private async executeToolCall(call: ToolCall, index: number): Promise<string> {
+    const name = call.function?.name ?? "";
+    const rawArgs = call.function?.arguments;
+    let args: Record<string, unknown> = {};
     try {
-      reply = await this.llm.complete(messages, { temperature: 0.2 });
-    } catch (exc) {
-      if (!images.length) {
-        this.session.pop();
-        throw exc;
-      }
-      try {
-        warn(`⚠️  模型不支持图片输入（${describeError(exc)}），改用纯文本推理。`);
-        reply = await this.llm.complete(this.buildMessages(userMessage, []), { temperature: 0.2 });
-      } catch (fallbackExc) {
-        this.session.pop();
-        throw fallbackExc;
-      }
-    }
-
-    this.emit({ role: "assistant", content: reply });
-
-    const plan = parsePlan(reply);
-    // 用户明确给出的链接优先于搜索结果；其余完全由模型生成的计划动态检索。
-    let hits = mergeHits(directUrlHits(userMessage), await this.runPlan(plan));
-
-    // 记录已经查过的关键词（含自动补全后的查询形式），用于拒绝重复的补充搜索。
-    const attemptedQueries = new Set<string>();
-    for (const keyword of cleanList(plan?.keywords)) {
-      const raw = keyword.toLowerCase().replace(/\s+/g, " ").trim();
-      if (raw) attemptedQueries.add(raw);
-      const built = buildQuery(keyword).toLowerCase().replace(/\s+/g, " ").trim();
-      if (built) attemptedQueries.add(built);
-    }
-    if (typeof plan?.goal === "string") {
-      const goalKey = plan.goal.toLowerCase().replace(/\s+/g, " ").trim();
-      if (goalKey) attemptedQueries.add(goalKey);
-    }
-
-    // 没有检索结果时不要直接把采集计划当答案：先用题目本身兜底检索，
-    // 仍为空则让模型基于自身知识谨慎作答，至少保证有可评分的答案。
-    if (!hits.length) {
-      const rawQuestion = typeof plan?.goal === "string" && plan.goal.trim() ? plan.goal : userMessage;
-      const fallbackQuery = rawQuestion.replace(/\s+/g, " ").trim().slice(0, 100);
-      if (fallbackQuery.length >= 2) {
-        warn("  ⚠️  规划关键词没有检索到结果，改用题目本身兜底检索。");
-        hits = await this.supplementalSearch(fallbackQuery, []);
-      }
-    }
-
-    let answer = "";
-    let lastFetchFailureCount = 0;
-    const markerRe =
-      /^[ \t]*[\[【]\s*Need\s+More\s+Search\s*[:：]?\s*.+?\s*[\]】][ \t]*$/gm;
-    // 下一轮只需要重新抓取「补充搜索」新增的结果，避免重复请求旧网页。
-    let pendingHits = hits;
-    // 跨轮次累积正文：补充搜索后仍然保留前几轮读到的关键页面。
-    const fetchedByUrl = new Map<string, string>();
-    const fetchedOrder: string[] = [];
-    const attemptedFetch = new Set<string>();
-    // 单次作答的正文预算，避免上下文过长拖慢模型。
-    const CONTEXT_CHAR_BUDGET = 24_000;
-    const PAGE_CHAR_LIMIT = 4_000;
-    // PDF 财报的关键指标可能出现在较靠后的位置，给 PDF 更长的正文。
-    const PDF_CHAR_LIMIT = 18_000;
-
-    for (let round = 0; round <= MAX_FOLLOW_UP_ROUNDS; round += 1) {
-      // ==== 深度爬取正文：首轮多读几篇，补搜轮优先读新结果 ====
-      info("\n🕸️  开始深度爬取网页正文...");
-      const pageBudget = round === 0 ? 6 : 5;
-      const candidates = mergeHits(pendingHits, hits).filter(
-        (hit) =>
-          !attemptedFetch.has(normalizeUrl(hit.url)) &&
-          !shouldSkipFetch(hit.url),
-      );
-      const topHits = candidates.slice(0, pageBudget);
-
-      let fetched: Array<{ title: string; url: string; result: FetchResult }> = [];
-      try {
-        const settled = await Promise.allSettled(
-          topHits.map(async (hit) => {
-            attemptedFetch.add(normalizeUrl(hit.url));
-            const timeout = /\.pdf(?:[?#]|$)/i.test(hit.url) ? 15_000 : 4_000;
-            return { title: hit.title, url: hit.url, result: await fetchPage(hit.url, timeout) };
-          }),
-        );
-        for (const outcome of settled) {
-          if (outcome.status === "fulfilled") {
-            fetched.push(outcome.value);
-          } else {
-            // 底层异常在 allSettled 里被吞掉，只记录并继续处理其他 URL。
-            warn(`  ⚠️ 并发抓取任务异常（已忽略）: ${describeError(outcome.reason)}`);
-          }
-        }
-      } catch (exc) {
-        warn(`  ⚠️ 网页抓取阶段异常，已降级使用搜索摘要: ${describeError(exc)}`);
-      }
-
-      let newContexts = 0;
-      let fetchFailureCount = 0;
-      const recordFetch = (title: string, url: string, result: FetchResult): void => {
-        this.emit({
-          role: "tool",
-          name: "web_fetch",
-          arguments: { url },
-          result: fetchOk(result)
-            ? `${result.status} OK, ${result.text.length} chars`
-            : `error: ${result.error}`,
-        });
-        console.log(colored(`\n[Tool Call] -> web_fetch`, BRIGHT_YELLOW, true));
-        console.log(`  URL: ${url}`);
-        if (fetchOk(result)) {
-          console.log(colored(`[Tool Result] <- web_fetch: 200 OK (${result.text.length} chars)`, BRIGHT_GREEN));
-          const key = normalizeUrl(url);
-          if (!fetchedByUrl.has(key)) {
-            const isPdf = /\.pdf(?:[?#]|$)/i.test(url);
-            const charLimit = isPdf ? PDF_CHAR_LIMIT : PAGE_CHAR_LIMIT;
-            fetchedByUrl.set(
-              key,
-              `【${title}】\n来源: ${url}\n正文：${result.text.slice(0, charLimit)}`,
-            );
-            // PDF / 公告优先占用上下文预算。
-            if (isPdf) fetchedOrder.unshift(key);
-            else fetchedOrder.push(key);
-            newContexts += 1;
-          }
-          success(`  ✅ [爬取成功] ${domainOf(url)} - ${title.slice(0, 20)}...`);
-        } else {
-          fetchFailureCount += 1;
-          console.log(colored(`[Tool Result] <- web_fetch: ERROR (${result.error})`, BRIGHT_RED));
-          warn(`  ⚠️ [爬取失败] ${domainOf(url)} - 使用搜索摘要替代 (${result.error})`);
-        }
-      };
-
-      for (const item of fetched) {
-        try {
-          recordFetch(item.title, item.url, item.result);
-        } catch (exc) {
-          warn(`  ⚠️ 处理抓取结果异常（已忽略）: ${describeError(exc)}`);
-        }
-      }
-
-      // ==== 一层链接扩展：正文页里的 PDF / 公告链接直接抓取 ====
-      // 财报的关键数字往往只在 PDF 里，而搜索摘要页只给一个 PDF 链接。
-      const discovered: string[] = [];
-      const discoveredKeys = new Set<string>();
-      for (const { result } of fetched) {
-        for (const link of result.links ?? []) {
-          const key = normalizeUrl(link);
-          if (attemptedFetch.has(key) || discoveredKeys.has(key) || shouldSkipFetch(link)) continue;
-          discoveredKeys.add(key);
-          discovered.push(link);
-          if (discovered.length >= 2) break;
-        }
-        if (discovered.length >= 2) break;
-      }
-      if (discovered.length) {
-        info(`  🔗 发现 ${discovered.length} 个 PDF / 公告链接，继续抓取正文...`);
-        let linked: Array<{ title: string; url: string; result: FetchResult }> = [];
-        try {
-          const linkedSettled = await Promise.allSettled(
-            discovered.map(async (url) => {
-              attemptedFetch.add(normalizeUrl(url));
-              return { title: `PDF/公告: ${domainOf(url)}`, url, result: await fetchPage(url, 12_000) };
-            }),
-          );
-          for (const outcome of linkedSettled) {
-            if (outcome.status === "fulfilled") {
-              linked.push(outcome.value);
-            } else {
-              warn(`  ⚠️ 链接扩展任务异常（已忽略）: ${describeError(outcome.reason)}`);
-            }
-          }
-        } catch (exc) {
-          warn(`  ⚠️ 链接扩展抓取异常（已忽略）: ${describeError(exc)}`);
-        }
-        for (const item of linked) {
-          try {
-            recordFetch(item.title, item.url, item.result);
-          } catch (exc) {
-            warn(`  ⚠️ 处理链接抓取结果异常（已忽略）: ${describeError(exc)}`);
-          }
-        }
-      }
-
-      // 优先保留最早（通常最相关）的页面，总量超出预算时截断。
-      const fetchedContexts: string[] = [];
-      let remaining = CONTEXT_CHAR_BUDGET;
-      for (const key of fetchedOrder) {
-        const context = fetchedByUrl.get(key);
-        if (!context) continue;
-        if (context.length >= remaining) {
-          fetchedContexts.push(context.slice(0, remaining));
-          break;
-        }
-        fetchedContexts.push(context);
-        remaining -= context.length;
-      }
-
-      if (!fetchedContexts.length) {
-        warn("  ⚠️  暂未成功抓取到网页正文，将降级使用搜索引擎摘要作答。");
-      } else if (newContexts === 0) {
-        info("  已复用前几轮抓取到的网页正文。");
-      }
-
-      try {
-        answer = await this.answerWithResults(
-          userMessage,
-          plan,
-          hits,
-          fetchedContexts,
-          images,
-          fetchFailureCount,
-          round >= MAX_FOLLOW_UP_ROUNDS,
-        );
-        lastFetchFailureCount = fetchFailureCount;
-      } catch (exc) {
-        error(`⚠️  [回答生成失败] ${describeError(exc)}`);
-        const previous = answer.replace(markerRe, "").trim();
-        if (previous) {
-          this.session.add("assistant", previous);
-          return previous;
-        }
-        return await this.emergencyAnswer(userMessage, plan, hits, images, exc);
-      }
-
-      if (!answer.trim()) {
-        return await this.emergencyAnswer(userMessage, plan, hits, images, "空回答");
-      }
-
-      // ==== 多轮工具调用：模型认为信息不足时自动补充搜索 ====
-      // 兼容中文括号 / 中文冒号；只认单独一行的标记，避免正文误触发。
-      const needSearchMatch =
-        /^[ \t]*[\[【]\s*Need\s+More\s+Search\s*[:：]?\s*(.+?)\s*[\]】][ \t]*$/m.exec(answer);
-      if (!needSearchMatch || round >= MAX_FOLLOW_UP_ROUNDS) break;
-
-      const newQuery = needSearchMatch[1].replace(/\s+/g, " ").trim();
-      if (newQuery.length < 2) break;
-
-      const queryKey = newQuery.toLowerCase();
-      if (attemptedQueries.has(queryKey)) {
-        warn("  ⏭️  补充搜索词与已有查询重复，跳过以节省 Token。");
-        break;
-      }
-      attemptedQueries.add(queryKey);
-
-      console.log(
-        colored(
-          `\n🔄 [多轮规划触发] Agent 认为信息不足，自动发起补充搜索：${newQuery}`,
-          BRIGHT_YELLOW,
-          true,
-        ),
-      );
-
-      const freshHits = await this.supplementalSearch(newQuery, hits);
-      if (!freshHits.length) {
-        warn("  ⚠️  补充搜索没有返回新的有效结果，直接使用当前答案。");
-        break;
-      }
-
-      hits = [...freshHits, ...hits];
-      pendingHits = freshHits;
-    }
-
-    // 去掉模型可能残留的「需要补充搜索」标记，避免展示给用户。
-    let finalAnswer = answer.replace(markerRe, "").trim();
-    if (!finalAnswer) {
-      // 最后一轮仍只输出补搜标记：强制再生成一次最终答案（禁止再要求补搜）。
-      const fallbackContexts = fetchedOrder
-        .map((key) => fetchedByUrl.get(key))
-        .filter((item): item is string => Boolean(item));
-      try {
-        finalAnswer = await this.answerWithResults(
-          userMessage,
-          plan,
-          hits,
-          fallbackContexts,
-          images,
-          lastFetchFailureCount,
-          true,
-        );
-        finalAnswer = finalAnswer.replace(markerRe, "").trim();
-      } catch {
-        finalAnswer = "";
-      }
-      if (!finalAnswer) {
-        finalAnswer = "无法从现有检索结果中确认该信息，请以题目要求的来源为准。";
-      }
-    }
-    this.session.add("assistant", finalAnswer);
-    return finalAnswer;
-  }
-
-  /** 多轮问答时按模型给出的新搜索词补检索，并过滤无效 / 重复结果。 */
-  private async supplementalSearch(query: string, existing: SearchHit[]): Promise<SearchHit[]> {
-    const searcher = this.resolveSearcher();
-
-    console.log(colored(`\n[Tool Call] -> web_search`, BRIGHT_YELLOW, true));
-    console.log(`  Query: ${query}`);
-
-    let results: SearchHit[];
-    try {
-      results = await searcher.search(query, 10);
-    } catch (exc) {
-      this.emit({
-        role: "tool",
-        name: "web_search",
-        arguments: { query, max_results: 10 },
-        result: `error: ${describeError(exc)}`,
-      });
-      console.log(colored(`[Tool Result] <- web_search: ERROR (${describeError(exc)})`, BRIGHT_RED));
-      return [];
-    }
-    this.emit({
-      role: "tool",
-      name: "web_search",
-      arguments: { query, max_results: 10 },
-      result: `${results.length} results`,
-    });
-    console.log(colored(`[Tool Result] <- web_search: ${results.length} results`, BRIGHT_GREEN));
-
-    const knownUrls = new Set(existing.map((hit) => normalizeUrl(hit.url)));
-    const knownTitles = new Set(existing.map((hit) => titleKey(hit.title)).filter(Boolean));
-
-    const fresh: SearchHit[] = [];
-    for (const hit of results) {
-      if (isBlocked(domainOf(hit.url)) || isListingPage(hit.url)) continue;
-      const urlKey = normalizeUrl(hit.url);
-      const tKey = titleKey(hit.title);
-      if (knownUrls.has(urlKey) || (tKey && knownTitles.has(tKey))) continue;
-      knownUrls.add(urlKey);
-      if (tKey) knownTitles.add(tKey);
-      fresh.push(hit);
-    }
-
-    // 与 runPlan 保持一致：权威来源小幅加权。
-    return fresh.sort((a, b) => {
-      const weightA = sourceWeight(domainOf(a.url));
-      const weightB = sourceWeight(domainOf(b.url));
-      const adjustedA = (a.score ?? 0) + (weightA === 0 ? 0.08 : 0);
-      const adjustedB = (b.score ?? 0) + (weightB === 0 ? 0.08 : 0);
-      return adjustedB - adjustedA || weightA - weightB;
-    });
-  }
-
-  /** 把真实网页正文作为上下文交给模型，生成 Markdown 格式回答。 */
-  private async answerWithResults(
-    userMessage: string,
-    plan: Plan | null,
-    hits: SearchHit[],
-    fetchedContexts: string[],
-    images: string[] = [],
-    fetchFailures = 0,
-    forceFinal = false,
-    timeoutMs?: number,
-  ): Promise<string> {
-    const goal = plan?.goal;
-    const parts: string[] = [`用户的问题：${userMessage}`];
-    if (typeof goal === "string" && goal.trim()) {
-      parts.push(`调研目标：${goal.trim()}`);
-    }
-
-    if (fetchedContexts.length) {
-      parts.push("以下是从部分网页中抓取到的真实正文内容：\n\n" + fetchedContexts.join("\n\n"));
-      parts.push("请优先基于上述正文内容回答。");
-    } else if (hits.length) {
-      parts.push("暂未成功抓取到网页正文，以下提供搜索引擎摘要：");
-    } else {
-      parts.push(
-        "本轮没有获取到有效检索结果。请基于你已有的知识谨慎回答，明确标注无法核实的信息，不要编造。",
-      );
-    }
-
-    if (hits.length) {
-      parts.push(
-        `\n以下是全部 ${hits.length} 条检索结果（请根据序号进行来源标注）：\n` +
-          this.formatResults(hits),
-      );
-    }
-    if (fetchFailures > 0) {
-      parts.push(
-        `注意：本轮有 ${fetchFailures} 个网页抓取失败（网络连接失败或被反爬）。` +
-          "抓取失败不代表信息不存在；绝不允许在只抓取一次失败后就给出“没找到”的结论。" +
-          "如果正文为空或提示未找到信息，必须立刻使用 [Need More Search: 新的关键词] " +
-          "换其他权威媒体源（如百度百科、新闻网站）交叉验证。",
-      );
-    }
-    if (forceFinal) {
-      parts.push(
-        "这是最后一轮作答：绝对不要再输出 [Need More Search] 标记，也不要继续搜索。" +
-          "请基于以上所有信息给出最终答案；无法确认的内容明确写“无法确认”，不要编造。",
-      );
-    }
-    parts.push("\n\n请综合以上信息回答问题，并**使用 Markdown 表格或列表排版**，以便于阅读。");
-
-    const systemPrompt = this.fileOutputs
-      ? `${ANSWER_SYSTEM_PROMPT}\n\n${FILE_OUTPUT_INSTRUCTION}`
-      : ANSWER_SYSTEM_PROMPT;
-
-    const text = parts.join("\n\n");
-    const content: string | ContentPart[] = images.length
-      ? [{ type: "text", text }, ...images.map((url) => imagePart(url))]
-      : text;
-
-    try {
-      return await this.llm.complete(
-        [
-          { role: "system", content: systemPrompt },
-          { role: "user", content },
-        ],
-        { temperature: 0.2, ...(timeoutMs ? { timeoutMs } : {}) },
-      );
-    } catch (exc) {
-      if (!images.length) throw exc;
-      // 模型不支持图片输入时退回纯文本，保证仍能生成答案。
-      return this.llm.complete(
-        [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: text },
-        ],
-        { temperature: 0.2, ...(timeoutMs ? { timeoutMs } : {}) },
-      );
-    }
-  }
-
-  /** 回答生成失败/为空时的兜底：用现有检索结果强制生成一次最终答案，绝不返回采集计划 JSON。 */
-  private async emergencyAnswer(
-    userMessage: string,
-    plan: Plan | null,
-    hits: SearchHit[],
-    images: string[],
-    cause: unknown,
-  ): Promise<string> {
-    const markerRe = /^[ \t]*[\[【]\s*Need\s+More\s+Search\s*[:：]?\s*.+?\s*[\]】][ \t]*$/gm;
-    try {
-      const fallback = await this.answerWithResults(
-        userMessage,
-        plan,
-        hits,
-        [],
-        images,
-        0,
-        true,
-        25_000,
-      );
-      const cleaned = fallback.replace(markerRe, "").trim();
-      if (cleaned) {
-        this.session.add("assistant", cleaned);
-        return cleaned;
+      if (typeof rawArgs === "string") {
+        args = rawArgs.trim() ? (JSON.parse(rawArgs) as Record<string, unknown>) : {};
+      } else if (rawArgs && typeof rawArgs === "object") {
+        args = rawArgs as Record<string, unknown>;
       }
     } catch {
-      // ignore
-    }
-    const text = `无法完成最终回答（${describeError(cause)}）。已检索到 ${hits.length} 条结果，但未能生成总结。`;
-    this.session.add("assistant", text);
-    return text;
-  }
-
-  /** 把检索结果格式化成带序号、可标注来源的纯文本上下文。 */
-  private formatResults(hits: SearchHit[], limit = 35, snippet = 400): string {
-    const blocks: string[] = [];
-    for (const [index, hit] of hits.slice(0, limit).entries()) {
-      let content = hit.content.replace(/\s+/g, " ").trim();
-      if (content.length > snippet) content = content.slice(0, snippet) + "…";
-      blocks.push(
-        `[${index + 1}] ${hit.title || "（无标题）"}\n` +
-          `    URL: ${hit.url}\n` +
-          `    摘要: ${content || "（无摘要）"}`,
-      );
-    }
-    return blocks.join("\n\n");
-  }
-
-  private async runPlan(plan: Plan | null): Promise<SearchHit[]> {
-    if (!plan || Object.keys(plan).length === 0) {
-      error("⚠️  [规划失败] 模型没有返回合法的 JSON 采集计划。");
-      return [];
+      return `工具参数解析失败: ${String(rawArgs).slice(0, 200)}`;
     }
 
-    const targets = cleanList(plan.targets);
-    const keywords = cleanList(plan.keywords);
-    // 每条查询多取一些结果，给后续正文抓取和答案生成留足候选。
-    const maxResults = Math.min(20, Math.max(12, cleanMaxResults(plan.max_results, 12)));
-    const timeRange = parseTimeRange(plan.time_range);
-
-    console.log(colored("═".repeat(56), CYAN));
-    console.log(
-      colored(`🎯 采集目标：${typeof plan.goal === "string" && plan.goal ? plan.goal : "未指定"}`, BRIGHT_WHITE, true),
-    );
-    console.log(`🌐 目标网站：${targets.join(", ") || "未指定"}`);
-    console.log(`🔑 检索关键词：${keywords.join(", ") || "未指定"}`);
-    console.log(`🕒 时间范围：${typeof plan.time_range === "string" ? plan.time_range : "未指定"}`);
-    console.log(`📦 单次条数：${maxResults}`);
-
-    // targets 只用于提示，真正决定是否检索的是关键词。
-    if (!keywords.length) {
-      warn("⏭️  [跳过] 检索关键词为空，没有可执行的内容。");
-      console.log(colored("═".repeat(56), CYAN));
-      return [];
-    }
-
-    const searcher = this.resolveSearcher();
-
-    const queries: string[] = [];
-    const seenQueries = new Set<string>();
-    const addQuery = (raw: string): void => {
-      const query = buildQuery(raw);
-      const key = query.toLowerCase();
-      if (query.length < 2 || seenQueries.has(key)) return;
-      seenQueries.add(key);
-      queries.push(query);
-    };
-    for (const keyword of keywords) addQuery(keyword);
-    // 财报 / 业绩类题目把确定性报告检索放在最前面，避免被随机关键词挤出前 3 条。
-    // 预检限时 60 秒：最多执行前 3 条查询，避免并发搜索拖慢整体耗时。
-    const activeQueries = queries.slice(0, 3);
-    if (queries.length > activeQueries.length) {
-      warn(
-        `⏱️  查询较多（${queries.length} 条），仅执行前 ${activeQueries.length} 条以控制耗时。`,
-      );
-    }
-
-    const unique = new Map<string, SearchHit>();
-    const seenTitles = new Set<string>();
-    let failures = 0;
-
-    warn("⏳ 规划完成，正在准备检索任务...");
-    // === 新增：打印显式的工具调用 trace ===
-    console.log(colored(`\n[Tool Call] -> web_search`, BRIGHT_YELLOW, true));
-    console.log(`  Queries: [${activeQueries.join(", ")}]`);
-    console.log(`  Max Results: ${maxResults}`);
-    console.log(
-      colored(
-        `🔍 正在并发检索 ${activeQueries.length} 条查询（目标网站 ${targets.length} 个）...`,
-        BRIGHT_CYAN,
-        true,
-      ),
-    );
-
-    const settled = await Promise.allSettled(
-      activeQueries.map((query) => searcher.search(query, maxResults, timeRange)),
-    );
-
-    settled.forEach((outcome, index) => {
-      const query = activeQueries[index];
-      if (outcome.status === "rejected") {
-        failures += 1;
-        this.emit({
-          role: "tool",
-          name: "web_search",
-          arguments: { query, max_results: maxResults },
-          result: `error: ${describeError(outcome.reason)}`,
-        });
-        error(`  ❌ [失败] 「${query}」${describeError(outcome.reason)}`);
-        return;
-      }
-
-      let added = 0;
-      let blocked = 0;
-      for (const hit of outcome.value) {
-        if (isBlocked(domainOf(hit.url)) || isListingPage(hit.url)) {
-          blocked += 1;
-          continue;
-        }
-        const urlKey = normalizeUrl(hit.url);
-        const tKey = titleKey(hit.title);
-        if (unique.has(urlKey) || (tKey && seenTitles.has(tKey))) continue;
-        unique.set(urlKey, hit);
-        if (tKey) seenTitles.add(tKey);
-        added += 1;
-      }
+    if (name === "web_search") {
+      const query = typeof args.query === "string" ? args.query.trim() : "";
+      const maxResultsNum = Number(args.max_results ?? 10);
+      const maxResults = Number.isFinite(maxResultsNum)
+        ? Math.min(Math.max(Math.trunc(maxResultsNum), 1), 20)
+        : 10;
+      if (!query) return "web_search 缺少 query 参数";
       this.emit({
         role: "tool",
         name: "web_search",
         arguments: { query, max_results: maxResults },
-        result: `${outcome.value.length} results, ${added} new`,
+        result: "running",
       });
-      success(
-        `  ✅ [完成] 「${query}」返回 ${outcome.value.length} 条，新增 ${added} 条，过滤 ${blocked} 条`,
-      );
-    });
+      try {
+        const hits = await this.resolveSearcher().search(query, maxResults);
+        const text = hits.length
+          ? hits
+              .map(
+                (hit, i) =>
+                  `[${i + 1}] ${hit.title || "（无标题）"}\nURL: ${hit.url}\n摘要: ${hit.content
+                    .replace(/\s+/g, " ")
+                    .slice(0, 400)}`,
+              )
+              .join("\n\n")
+              .slice(0, 6_000)
+          : "没有搜索到结果。";
+        this.emit({
+          role: "tool",
+          name: "web_search",
+          arguments: { query, max_results: maxResults },
+          result: `${hits.length} results`,
+        });
+        return text;
+      } catch (exc) {
+        const message = describeError(exc);
+        this.emit({
+          role: "tool",
+          name: "web_search",
+          arguments: { query, max_results: maxResults },
+          result: `error: ${message}`,
+        });
+        return `web_search 失败: ${message}`;
+      }
+    }
 
-    const ordered = [...unique.values()].sort((a, b) => {
-      const weightA = sourceWeight(domainOf(a.url));
-      const weightB = sourceWeight(domainOf(b.url));
-      const adjustedA = (a.score ?? 0) + (weightA === 0 ? 0.08 : 0);
-      const adjustedB = (b.score ?? 0) + (weightB === 0 ? 0.08 : 0);
-      return adjustedB - adjustedA || weightA - weightB;
-    });
-    const { kept, removed } = dedupeNearTitles(ordered);
+    if (name === "web_fetch") {
+      const url = typeof args.url === "string" ? args.url.trim() : "";
+      if (!url) return "web_fetch 缺少 url 参数";
+      this.emit({ role: "tool", name: "web_fetch", arguments: { url }, result: "running" });
+      const result = await fetchPage(url, 15_000);
+      if (!fetchOk(result)) {
+        const message = result.error || "无正文";
+        this.emit({
+          role: "tool",
+          name: "web_fetch",
+          arguments: { url },
+          result: `error: ${message}`,
+        });
+        return `web_fetch 失败 (${url}): ${message}`;
+      }
+      this.emit({
+        role: "tool",
+        name: "web_fetch",
+        arguments: { url },
+        result: `${result.status} OK, ${result.text.length} chars`,
+      });
+      return `URL: ${result.url || url}\n正文:\n${result.text.slice(0, 8_000)}`;
+    }
 
-    console.log();
-    success(
-      `✅ 去重后共 ${kept.length} 条结果（近似标题合并 ${removed} 条）` +
-        "，按相关性排序、权威来源小幅加权" +
-        (failures ? `，${failures} 条查询失败` : ""),
-    );
-    kept.slice(0, 20).forEach((hit, index) => {
-      console.log(`  ${index + 1}. [${(hit.score ?? 0).toFixed(2)}] ${hit.title}`);
-      console.log(`     ${domainOf(hit.url)} | ${normalizeUrl(hit.url)}`);
-    });
-    if (kept.length > 20) console.log(`  ... 其余 ${kept.length - 20} 条略`);
-    console.log(colored("✅ 采集计划执行完毕。", BRIGHT_GREEN, true));
-    console.log(colored("═".repeat(56), CYAN));
-    console.log(colored(`[Tool Result] <- web_search: ${kept.length} results`, BRIGHT_GREEN));
-    return kept;
+    return `未知工具: ${name || "(空)"} ` + `(call ${call.id ?? index})`;
+  }
+
+  /**
+   * 标准 OpenAI Function Calling 循环：
+   * 首次请求只发送 system 提示词 + 用户原始 prompt + tools；
+   * 模型返回 tool_calls 时本地执行工具，并以 role=tool 回传结果，直到模型给出纯文本答案。
+   */
+  async chat(userMessage: string): Promise<string> {
+    this.session.add("user", userMessage);
+    const images = await loadImageAttachments(userMessage);
+    const systemPrompt = this.fileOutputs
+      ? `${this.systemPrompt}\n\n${FILE_OUTPUT_INSTRUCTION}`
+      : this.systemPrompt;
+    const userContent: string | ContentPart[] = images.length
+      ? [{ type: "text", text: userMessage }, ...images.map((url) => imagePart(url))]
+      : userMessage;
+
+    const messages: ChatMessage[] = [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: userContent },
+    ];
+
+    const MAX_TOOL_ROUNDS = 6;
+    const MAX_TOOL_CALLS = 10;
+    let executedToolCalls = 0;
+    let finalText = "";
+
+    for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
+      const isLast = round >= MAX_TOOL_ROUNDS || executedToolCalls >= MAX_TOOL_CALLS;
+      if (isLast && round > 0) {
+        messages.push({
+          role: "user",
+          content:
+            "请停止调用工具，基于以上所有工具结果直接给出最终中文答案；无法确认的信息明确说明，不要编造。",
+        });
+      }
+      const requestOptions = {
+        temperature: 0.2,
+        tools: TOOL_DEFINITIONS,
+        toolChoice: isLast ? "none" : "auto",
+        timeoutMs: 60_000,
+      };
+
+      let response: { content: string; tool_calls: ToolCall[] };
+      try {
+        response = await this.llm.completeMessage(messages, requestOptions);
+      } catch (exc) {
+        if (round === 0 && images.length) {
+          // 模型不支持图片输入时退回纯文本，仍然保持 system + 用户原始 prompt。
+          warn(`⚠️  模型不支持图片输入（${describeError(exc)}），改用纯文本推理。`);
+          messages[1] = { role: "user", content: userMessage };
+          response = await this.llm.completeMessage(messages, requestOptions);
+        } else {
+          throw exc;
+        }
+      }
+
+      let effectiveCalls = response.tool_calls;
+      if (!effectiveCalls.length) {
+        const dsmlCalls = parseDsmlToolCalls(response.content);
+        if (dsmlCalls.length) {
+          effectiveCalls = dsmlCalls;
+          response = { content: "", tool_calls: dsmlCalls };
+        }
+      }
+
+      if (response.content) {
+        this.emit({ role: "assistant", content: response.content });
+      }
+
+      if (!isLast && effectiveCalls.length) {
+        const normalizedCalls = effectiveCalls.map((call, index) => ({
+          ...call,
+          id: call.id ?? `call_${round}_${index}`,
+        }));
+        messages.push({
+          role: "assistant",
+          content: response.content,
+          tool_calls: normalizedCalls,
+        });
+        for (const [index, call] of normalizedCalls.entries()) {
+          const result = await this.executeToolCall(call, index);
+          messages.push({
+            role: "tool",
+            tool_call_id: call.id ?? `call_${round}_${index}`,
+            content: result,
+          });
+          executedToolCalls += 1;
+        }
+        continue;
+      }
+
+      let content = response.content;
+      if (/<[｜|]{2}DSML[｜|]{2}/.test(content)) {
+        content = content.replace(/<[｜|]{2}DSML[｜|]{2}[\s\S]*$/i, "").trim();
+      }
+      finalText = content.trim();
+      break;
+    }
+
+    if (!finalText) {
+      finalText = "无法从现有信息中生成最终答案。";
+    }
+    this.session.add("assistant", finalText);
+    return finalText;
   }
 }
 

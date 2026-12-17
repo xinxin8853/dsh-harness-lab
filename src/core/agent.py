@@ -10,6 +10,8 @@ SimpleAgent 只做五件事：
 
 from __future__ import annotations
 
+from typing import Any
+
 import difflib
 import json
 import re
@@ -58,6 +60,53 @@ ANSWER_SYSTEM_PROMPT = """你是一名严谨的调研分析助手。
 """
 
 
+
+TOOL_SYSTEM_PROMPT = """你是一名严谨的网络调研助手。
+你可以使用以下工具：
+- web_search(query, max_results)：搜索互联网，返回标题、URL 和摘要。
+- web_fetch(url)：抓取指定网页的正文（支持 HTML 和 PDF）。
+
+工作方式：
+1. 回答需要外部事实、最新信息或原文核对的问题前，先调用 web_search。
+2. 如果摘要不足以确认细节，调用 web_fetch 打开权威来源原文；可以多轮搜索和抓取。
+3. 收集到足够信息后，不再调用工具，直接用中文给出最终答案。
+
+要求：
+- 完整覆盖题目的每个小问，给出明确的数字、日期、名单、排名和结论。
+- 关键结论后标注来源 URL。
+- 无法确认的信息如实说明，不要编造。
+- 如果题目要求生成文件，在最终回答中用 [Save File: 文件名] 标明文件名，并紧接着输出完整内容的代码块。"""
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "搜索互联网，返回标题、URL 和摘要列表",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "搜索关键词"},
+                    "max_results": {"type": "integer", "description": "返回结果数量（1-20，默认 10）"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "抓取指定 URL 的网页正文（支持 HTML 和 PDF）",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string", "description": "要抓取的完整 URL"}},
+                "required": ["url"],
+            },
+        },
+    },
+]
+
 class SimpleAgent:
     """最简 Agent：理解需求 -> 生成采集计划 -> 执行采集 -> 深度阅读作答。"""
 
@@ -85,7 +134,7 @@ class SimpleAgent:
             )
         self.llm = llm
         self.searcher = searcher
-        self.system_prompt = system_prompt or SYSTEM_PROMPT
+        self.system_prompt = system_prompt or TOOL_SYSTEM_PROMPT
         self.session = session or Session(system_prompt=self.system_prompt)
 
     def _build_messages(self, user_message: str) -> list[dict[str, str]]:
@@ -97,61 +146,97 @@ class SimpleAgent:
         ]
 
     def chat(self, user_message: str) -> str:
-        messages = self._build_messages(user_message)
+        """标准 Function Calling 循环：首轮只发送 system + 用户原始 prompt + tools。"""
         self.session.add("user", user_message)
-        
-        try:
-            reply = self.llm.complete(messages)
-        except Exception:
-            self.session.pop()
-            raise
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": user_message},
+        ]
+        max_rounds = 8
+        final_text = ""
+        for round_index in range(max_rounds + 1):
+            is_last = round_index >= max_rounds
+            response = self.llm.complete_message(
+                messages,
+                tools=TOOLS,
+                tool_choice="none" if is_last else "auto",
+                timeout=60.0,
+            )
+            content = response["content"]
+            tool_calls = response["tool_calls"]
+            if content:
+                print(f"Assistant: {content[:200]}")
+            if not is_last and tool_calls:
+                normalized: list[dict[str, Any]] = []
+                for i, call in enumerate(tool_calls):
+                    call = dict(call)
+                    call.setdefault("type", "function")
+                    call["id"] = call.get("id") or f"call_{round_index}_{i}"
+                    normalized.append(call)
+                messages.append({"role": "assistant", "content": content, "tool_calls": normalized})
+                for call in normalized:
+                    fn = call.get("function") or {}
+                    name = str(fn.get("name", ""))
+                    raw_args = fn.get("arguments", "{}")
+                    if isinstance(raw_args, str):
+                        try:
+                            args = json.loads(raw_args) if raw_args.strip() else {}
+                        except Exception:
+                            args = {}
+                    elif isinstance(raw_args, dict):
+                        args = raw_args
+                    else:
+                        args = {}
+                    result = self._execute_tool_call(name, args)
+                    messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+                continue
+            final_text = content.strip()
+            break
+        if not final_text:
+            final_text = "无法从现有信息中生成最终答案。"
+        self.session.add("assistant", final_text)
+        return final_text
 
-        plan = self._parse_plan(reply)
-        hits = self._run_plan(plan)
+    def _execute_tool_call(self, name: str, args: dict[str, Any]) -> str:
+        if name == "web_search":
+            query = str(args.get("query", "")).strip()
+            if not query:
+                return "web_search 缺少 query 参数"
+            try:
+                max_results = int(args.get("max_results", 10))
+            except (TypeError, ValueError):
+                max_results = 10
+            max_results = min(max(max_results, 1), 20)
+            print(ui.colored(f"\n[Tool Call] -> web_search: {query}", ui.YELLOW))
+            try:
+                if self.searcher is None:
+                    self.searcher = TavilySearcher()
+                hits = self.searcher.search(query, max_results=max_results)
+            except Exception as exc:
+                print(ui.colored(f"[Tool Result] <- web_search: ERROR ({exc})", ui.RED))
+                return f"web_search 失败: {exc}"
+            if not hits:
+                return "没有搜索到结果。"
+            lines = []
+            for i, hit in enumerate(hits, 1):
+                snippet = re.sub(r"\s+", " ", hit.content or "").strip()[:400]
+                lines.append(f"[{i}] {hit.title or '（无标题）'}\nURL: {hit.url}\n摘要: {snippet}")
+            print(ui.colored(f"[Tool Result] <- web_search: {len(hits)} results", ui.GREEN))
+            return "\n\n".join(lines)[:12000]
 
-        if not hits:
-            self.session.add("assistant", reply)
-            return reply
+        if name == "web_fetch":
+            url = str(args.get("url", "")).strip()
+            if not url:
+                return "web_fetch 缺少 url 参数"
+            print(ui.colored(f"\n[Tool Call] -> web_fetch: {url}", ui.YELLOW))
+            res = fetch(url, timeout=15.0)
+            if not res.ok:
+                print(ui.colored(f"[Tool Result] <- web_fetch: ERROR ({res.error})", ui.RED))
+                return f"web_fetch 失败 ({url}): {res.error or '无正文'}"
+            print(ui.colored(f"[Tool Result] <- web_fetch: 200 OK ({len(res.text)} chars)", ui.GREEN))
+            return f"URL: {res.url or url}\n正文:\n{res.text[:12000]}"
 
-        # 第一轮：基于初始结果的深度爬取与作答
-        answer = self._process_and_answer(user_message, plan, hits)
-
-        # 第二轮：检查是否需要补充搜索
-        need_search_match = re.search(r"\[Need More Search:\s*(.+?)\]", answer)
-        if need_search_match:
-            new_query = need_search_match.group(1).strip()
-            print(ui.colored(f"\n🔄 [多轮规划触发] Agent 认为信息不足，自动发起补充搜索：{new_query}", ui.YELLOW, bold=True))
-            
-            # 构造补充搜索的 plan
-            supplement_plan = {
-                "goal": f"补充搜索：{new_query}",
-                "targets": plan.get("targets", []),
-                "keywords": [new_query],
-                "time_range": plan.get("time_range", ""),
-                "max_results": 5
-            }
-            new_hits = self._run_plan(supplement_plan)
-            
-            if new_hits:
-                # 合并新旧结果（去重）
-                all_hits = hits + new_hits
-                unique_hits = []
-                seen_urls = set()
-                for h in all_hits:
-                    norm_url = self._normalize_url(h.url)
-                    if norm_url not in seen_urls:
-                        seen_urls.add(norm_url)
-                        unique_hits.append(h)
-                
-                # 清理掉指令标记，重新生成最终回答
-                clean_answer = re.sub(r"\[Need More Search:\s*(.+?)\]", "", answer).strip()
-                final_prompt = f"之前的回答草稿：\n{clean_answer}\n\n请结合最新的补充搜索结果，输出最终的完整回答。"
-                answer = self._process_and_answer(user_message, plan, unique_hits, extra_instruction=final_prompt)
-            else:
-                answer = re.sub(r"\[Need More Search:\s*(.+?)\]", "", answer).strip()
-
-        self.session.add("assistant", answer)
-        return answer
+        return f"未知工具: {name}"
 
     def _process_and_answer(self, user_message: str, plan: dict, hits: list, extra_instruction: str = "") -> str:
         print(ui.colored("\n🕸️  开始深度爬取网页正文...", ui.CYAN))
