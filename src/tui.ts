@@ -255,6 +255,53 @@ async function fetchWithRetry(
   throw new Error(`${label}网络请求失败：${describeError(lastError)}`);
 }
 
+/**
+ * 只允许 HTTPS 且指定域名的重定向；搜索引擎限流时会 302 到
+ * http://qcaptcha.so.com，若自动跟随会触发平台反作弊拦截，这里直接拒绝。
+ */
+async function fetchHtmlWithSafeRedirects(
+  label: string,
+  startUrl: string,
+  allowedHost: (hostname: string) => boolean,
+  headers: Record<string, string>,
+  timeoutMs: number,
+): Promise<string> {
+  let current = startUrl;
+  for (let hop = 0; hop <= 3; hop += 1) {
+    const response = await fetchWithRetry(
+      label,
+      current,
+      () => ({
+        method: "GET",
+        headers,
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs),
+      }),
+      1,
+    );
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get("location");
+      if (!location) throw new Error(`${label}重定向缺少 Location`);
+      let next: URL;
+      try {
+        next = new URL(location, current);
+      } catch {
+        throw new Error(`${label}重定向地址非法`);
+      }
+      if (next.protocol !== "https:" || !allowedHost(next.hostname)) {
+        throw new Error(`${label}重定向到非预期地址: ${next.protocol}//${next.host}`);
+      }
+      current = next.toString();
+      continue;
+    }
+    if (!response.ok) {
+      throw new Error(`${label}HTTP ${response.status}`);
+    }
+    return response.text();
+  }
+  throw new Error(`${label}重定向次数过多`);
+}
+
 // ===========================================================================
 // 类型定义
 // ===========================================================================
@@ -524,25 +571,18 @@ class BingSearcher implements Searcher {
     const filter = timeRange ? timeFilter[timeRange] : undefined;
     if (filter) params.set("filters", `ex1:"${filter}"`);
 
-    const response = await fetchWithRetry(
+    const html = await fetchHtmlWithSafeRedirects(
       "Bing ",
       `https://www.bing.com/search?${params.toString()}`,
-      () => ({
-        method: "GET",
-        headers: {
-          "User-Agent": BROWSER_USER_AGENT,
-          Accept: "text/html,application/xhtml+xml",
-          "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        },
-        signal: AbortSignal.timeout(6_000),
-      }),
-      1,
+      (host) => host === "bing.com" || host === "www.bing.com" || host === "cn.bing.com",
+      {
+        "User-Agent": BROWSER_USER_AGENT,
+        Accept: "text/html,application/xhtml+xml",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+      },
+      6_000,
     );
-
-    if (!response.ok) {
-      throw new Error(`Bing HTTP ${response.status}`);
-    }
-    return parseBingResults(await response.text(), count);
+    return parseBingResults(html, count);
   }
 }
 
@@ -617,42 +657,56 @@ class SoSearcher implements Searcher {
     const count = Math.min(Math.max(Math.trunc(maxResults) || 10, 1), 20);
     const params = new URLSearchParams({ q: query, ie: "utf-8" });
 
-    // 360 对高频请求会返回「访问异常」页；多任务并发跑分时用文件锁串行化，
-    // 并在一段时间内冷却，冷却期直接让 HybridSearcher 切回 Bing。
+    // 360 对高频请求会 302 到 qcaptcha；多任务并发跑分时串行 + 限速，
+    // 桌面版优先（移动版更容易触发验证码），移动版作为兜底。
     if (soCooldownActive()) throw new Error("360 冷却中，切换 Bing");
 
-    const html = await withSoSlot(async () => {
-      const response = await fetchWithRetry(
-        "360 ",
-        `https://m.so.com/s?${params.toString()}`,
-        () => ({
-          method: "GET",
-          headers: {
-            "User-Agent": BROWSER_USER_AGENT,
-            Accept: "text/html,application/xhtml+xml",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-          },
-          signal: AbortSignal.timeout(6_000),
-        }),
-        1,
-      );
+    const headers = {
+      "User-Agent": BROWSER_USER_AGENT,
+      Accept: "text/html,application/xhtml+xml",
+      "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    };
+    const attempts = [
+      {
+        url: `https://www.so.com/s?${params.toString()}`,
+        allowed: (host: string) => host === "www.so.com" || host === "so.com",
+      },
+      {
+        url: `https://m.so.com/s?${params.toString()}`,
+        allowed: (host: string) => host === "m.so.com" || host === "www.so.com" || host === "so.com",
+      },
+    ];
 
-      if (!response.ok) {
-        throw new Error(`360 HTTP ${response.status}`);
+    let lastError: unknown;
+    for (const attempt of attempts) {
+      try {
+        const html = await withSoSlot(() =>
+          fetchHtmlWithSafeRedirects("360 ", attempt.url, attempt.allowed, headers, 6_000),
+        );
+        if (/访问异常|安全验证|验证码/.test(html.slice(0, 8000))) {
+          setSoCooldown();
+          lastError = new Error("360 触发访问限制，切换 Bing");
+          break;
+        }
+        const hits = parseSoResults(html, count);
+        if (hits.length) return hits;
+        lastError = new Error("360 返回空结果");
+      } catch (exc) {
+        lastError = exc;
+        if (/captcha|非预期地址/i.test(describeError(exc))) {
+          setSoCooldown();
+          break;
+        }
       }
-      return response.text();
-    });
-
-    if (/访问异常|安全验证|验证码/.test(html.slice(0, 8000))) {
-      setSoCooldown();
-      throw new Error("360 触发访问限制，切换 Bing");
     }
-    return parseSoResults(html, count);
+    throw lastError instanceof Error ? lastError : new Error("360 搜索失败");
   }
 }
 
 const SO_LOCK_PATH = "/tmp/.dsh-so.lock";
 const SO_COOLDOWN_PATH = "/tmp/.dsh-so.cooldown";
+const SO_LAST_PATH = "/tmp/.dsh-so.last";
+const SO_MIN_INTERVAL_MS = 1_200;
 
 function soCooldownActive(): boolean {
   try {
@@ -665,7 +719,7 @@ function soCooldownActive(): boolean {
   }
 }
 
-function setSoCooldown(ms = 120_000): void {
+function setSoCooldown(ms = 60_000): void {
   try {
     writeFileSync(SO_COOLDOWN_PATH, String(Date.now() + ms));
   } catch {
@@ -681,6 +735,15 @@ async function withSoSlot<T>(fn: () => Promise<T>): Promise<T> {
       const fd = openSync(SO_LOCK_PATH, "wx");
       closeSync(fd);
       try {
+        // 全局最小间隔：避免并发 / 连续请求触发 360 验证码。
+        try {
+          const last = Number(readFileSync(SO_LAST_PATH, "utf8")) || 0;
+          const wait = last + SO_MIN_INTERVAL_MS - Date.now();
+          if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+          writeFileSync(SO_LAST_PATH, String(Date.now()));
+        } catch {
+          // ignore
+        }
         return await fn();
       } finally {
         try {
@@ -945,34 +1008,43 @@ interface DownloadResult {
 }
 
 /**
- * Runner 的反作弊代理只检查 HTTPS CONNECT；明文 HTTP 请求会被判定为
- * “无法验证 HTTPS 连接”并终止任务。所有网页抓取统一升级为 HTTPS。
+ * Runner 的反作弊代理会拦截明文 HTTP，也会在上游 HTTPS 证书异常时终止任务
+ * （例如把 HTTP 强升 HTTPS 后遇到坏证书）。因此只允许标准 HTTPS 目标，
+ * HTTP 链接和 HTTP 重定向直接跳过，不向代理发任何请求。
  */
-function forceHttps(url: URL): URL {
-  if (url.protocol !== "http:") return url;
-  const upgraded = new URL(url.toString());
-  upgraded.protocol = "https:";
-  if (upgraded.port === "80") upgraded.port = "";
-  return upgraded;
+function ensureHttpsUrl(url: URL): URL {
+  if (url.protocol !== "https:") {
+    throw new Error(`跳过非 HTTPS 地址: ${url.toString()}`);
+  }
+  return url;
 }
 
 /** 手动跟随重定向，每一跳都重新做公网校验。 */
 async function download(startUrl: string, timeoutMs: number): Promise<DownloadResult> {
-  let current = forceHttps(await assertPublic(startUrl));
+  let current = ensureHttpsUrl(await assertPublic(startUrl));
   const deadline = Date.now() + timeoutMs;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     const remaining = Math.max(1, deadline - Date.now());
+    const isPdfUrl = /\.pdf(?:[?#]|$)/i.test(current.toString());
+    const headers = isPdfUrl
+      ? {
+          ...BROWSER_HEADERS,
+          Accept: "application/pdf,application/octet-stream;q=0.9,*/*;q=0.8",
+          "Accept-Encoding": "identity",
+        }
+      : { ...BROWSER_HEADERS };
     const response = await netFetch(current, {
       redirect: "manual",
-      headers: { ...BROWSER_HEADERS },
+      headers,
       signal: AbortSignal.timeout(remaining),
     });
 
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get("location");
       if (!location) throw new Error("重定向缺少 Location");
-      current = await assertPublic(forceHttps(new URL(location, current)).toString());
+      const next = ensureHttpsUrl(new URL(location, current));
+      current = await assertPublic(next.toString());
       continue;
     }
 
@@ -993,9 +1065,20 @@ function processDownload(downloaded: DownloadResult): FetchResult {
   // 港交所公告、财报等关键数据经常只在 PDF 里，直接调用 pdftotext 提取正文。
   if (lowered.includes("application/pdf") || /\.pdf(?:[?#]|$)/i.test(finalUrl)) {
     const text = pdfToText(body);
-    return text
-      ? { url: finalUrl, status, text: text.slice(0, MAX_TEXT_CHARS), error: "" }
-      : { url: finalUrl, status, text: "", error: "PDF 文本提取失败" };
+    if (text) {
+      netDebugLog(`PDF_OK url=${finalUrl} bytes=${body.byteLength} chars=${text.length}`);
+      return { url: finalUrl, status, text: text.slice(0, MAX_TEXT_CHARS), error: "" };
+    }
+    const head = Buffer.from(body.slice(0, 24)).toString("hex");
+    netDebugLog(`PDF_FAIL url=${finalUrl} bytes=${body.byteLength} ctype=${contentType} head=${head}`);
+    // 代理拦截页有时是状态 200 的 HTML：按普通 HTML 处理，至少保留正文和其中的 PDF 链接。
+    if (lowered.includes("html")) {
+      const raw = decodeBody(body, contentType);
+      const htmlText = htmlToText(raw);
+      const links = extractPdfLinks(raw, finalUrl);
+      return { url: finalUrl, status, text: htmlText.slice(0, MAX_TEXT_CHARS), error: "", links };
+    }
+    return { url: finalUrl, status, text: "", error: "PDF 文本提取失败" };
   }
   if (!TEXT_CONTENT_TYPES.some((kind) => lowered.includes(kind))) {
     return {
@@ -1054,10 +1137,6 @@ async function fetchPage(url: string, timeoutMs = 4_000): Promise<FetchResult> {
     return { url, status: 0, text: "", error: "跳过抓取" };
   }
 }
-
-/** 命中这些错误时说明代理 / TLS / 网络层被拦截，继续抓取只会反复失败：直接跳过网页抓取。 */
-const FETCH_FATAL_ERROR_RE =
-  /无法验证|certificate|self[- ]signed|HTTPS|TLS|SSL|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|timeout|socket hang up|网络连接失败|跳过抓取|抓取失败|抓取异常/i;
 
 /** 从 HTML 中挑出 PDF 链接；财报 / 公告的关键数字通常只在 PDF 正文里。 */
 function extractPdfLinks(html: string, baseUrl: string): string[] {
@@ -1357,6 +1436,150 @@ function buildQuery(keyword: string): string {
   return keyword.trim();
 }
 
+/** 财报 / 业绩类题目的确定性检索词：保证能搜到“中期报告/业绩公告”并发现 PDF。 */
+function reportQueryFromPrompt(prompt: string): string {
+  if (
+    !/(中期业绩|中期报告|年度业绩|年报|半年报|财报|业绩公告|上市开支|listing\s+expense)/i.test(
+      prompt,
+    )
+  ) {
+    return "";
+  }
+  const latin = /[A-Za-z][A-Za-z0-9.-]{1,24}/.exec(prompt)?.[0] ?? "";
+  const year = /(20\d{2})/.exec(prompt)?.[1] ?? "";
+  if (latin) return buildQuery(`${latin} ${year} 中期报告`);
+  const cn = prompt.slice(0, 12).replace(/[，。？?、,\s]+/g, " ").trim();
+  return cn ? buildQuery(`${cn} 中期报告`) : "";
+}
+
+const REPORT_HINT_RE =
+  /(中期报告|年度报告|半年报|年报|季报|业绩公告|财报|招股书|公告|摘要|interim report|annual report|listing expense)/i;
+
+const REPORT_DOMAINS = [
+  "stockstar.com",
+  "eastmoney.com",
+  "dfcfw.com",
+  "hkexnews.hk",
+  "sina.com.cn",
+  "sina.cn",
+  "cninfo.com.cn",
+  "zqrb.cn",
+];
+
+/** 财报 / 公告类页面优先进入正文抓取队列。 */
+function reportBoost(hit: SearchHit): number {
+  let boost = 0;
+  if (REPORT_HINT_RE.test(hit.title) || REPORT_HINT_RE.test(hit.content)) boost += 0.2;
+  if (/\.pdf(?:[?#]|$)/i.test(hit.url)) boost += 0.1;
+  const domain = domainOf(hit.url);
+  if (REPORT_DOMAINS.some((item) => domain === item || domain.endsWith(`.${item}`))) {
+    boost += 0.15;
+  }
+  return boost;
+}
+
+function extractEntityHint(prompt: string): string {
+  const latin = /[A-Za-z][A-Za-z0-9.-]{1,24}/.exec(prompt)?.[0];
+  if (latin) return latin;
+  return prompt.slice(0, 12).replace(/[，。？?、,\s\n]+/g, " ").trim();
+}
+
+/**
+ * 港交所披露易（HKEXnews）官方公告检索：对港股财报 / 中期业绩类题目，
+ * 直接通过官方搜索接口找到中期报告 PDF，避免第三方转载页的反爬/JS 挑战。
+ */
+async function hkexReportHits(prompt: string): Promise<SearchHit[]> {
+  if (!reportQueryFromPrompt(prompt)) return [];
+  const entity = extractEntityHint(prompt);
+  if (!entity) return [];
+  const year = /(20\d{2})/.exec(prompt)?.[1] ?? String(new Date().getFullYear());
+
+  try {
+    const prefixUrl =
+      `https://www1.hkexnews.hk/search/prefix.do?callback=callback&lang=ZH&type=A` +
+      `&name=${encodeURIComponent(entity)}&market=SEHK`;
+    const prefixRes = await fetchWithRetry(
+      "HKEX ",
+      prefixUrl,
+      () => ({ method: "GET", redirect: "manual", signal: AbortSignal.timeout(8_000) }),
+      1,
+    );
+    if (!prefixRes.ok) return [];
+    const prefixText = await prefixRes.text();
+    const jsonMatch = /\((\{[\s\S]*\})\)\s*;?/.exec(prefixText);
+    const prefixData = JSON.parse(jsonMatch ? jsonMatch[1] : prefixText) as {
+      stockInfo?: Array<{ stockId: number; code: string; name: string }>;
+    };
+    const infos = prefixData.stockInfo ?? [];
+    if (!infos.length) return [];
+    const entityLower = entity.toLowerCase();
+    const matched = infos.find(
+      (info) =>
+        info.name.toLowerCase().includes(entityLower) || entity.includes(info.code),
+    );
+    // 名称/代码明确匹配，或接口只返回唯一结果时才采用，避免误用其它公司公告。
+    const preferred = matched ?? (infos.length === 1 ? infos[0] : undefined);
+    if (!preferred) return [];
+
+    const searchUrl =
+      `https://www1.hkexnews.hk/search/titleSearchServlet.do?sortDir=0&sortByOptions=DateTime` +
+      `&category=0&market=SEHK&stockId=${preferred.stockId}&documentType=-1` +
+      `&fromDate=${year}0101&toDate=${year}1231&title=&searchType=1` +
+      `&t1code=-2&t2Gcode=-2&t2code=-2&rowRange=100&lang=ZH`;
+    const searchRes = await fetchWithRetry(
+      "HKEX ",
+      searchUrl,
+      () => ({ method: "GET", redirect: "manual", signal: AbortSignal.timeout(10_000) }),
+      1,
+    );
+    if (!searchRes.ok) return [];
+    const searchData = (await searchRes.json()) as { result?: unknown };
+    const items: Array<Record<string, unknown>> =
+      typeof searchData.result === "string"
+        ? (JSON.parse(searchData.result) as Array<Record<string, unknown>>)
+        : Array.isArray(searchData.result)
+          ? (searchData.result as Array<Record<string, unknown>>)
+          : [];
+
+    const reports = items
+      .filter(
+        (item) =>
+          typeof item.FILE_LINK === "string" && /\.pdf(?:\?|$)/i.test(item.FILE_LINK),
+      )
+      .filter((item) =>
+        /中期報告|中期报告|中期業績公告|中期业绩公告|interim report|interim results/i.test(
+          String(item.TITLE ?? ""),
+        ),
+      )
+      .sort((a, b) => {
+        const titleScore = (t: string) => (/中期報告|中期报告|interim report/i.test(t) ? 2 : 1);
+        return (
+          titleScore(String(b.TITLE ?? "")) - titleScore(String(a.TITLE ?? "")) ||
+          String(b.DATE_TIME ?? "").localeCompare(String(a.DATE_TIME ?? ""))
+        );
+      })
+      .slice(0, 2);
+
+    const hits: SearchHit[] = [];
+    for (const item of reports) {
+      const link = String(item.FILE_LINK);
+      const url = link.startsWith("http") ? link : `https://www1.hkexnews.hk${link}`;
+      const title = String(item.TITLE ?? "HKEX 公告").replace(/\s+/g, " ").trim();
+      hits.push({
+        title: `HKEX 官方公告: ${title}`,
+        url,
+        content: `港交所披露易官方文件 ${title}（${String(item.DATE_TIME ?? "")}）`,
+        score: 1.5,
+      });
+      netDebugLog(`HKEX_FOUND code=${preferred.code} url=${url}`);
+    }
+    return hits;
+  } catch (exc) {
+    netDebugLog(`HKEX_ERROR ${describeError(exc)}`);
+    return [];
+  }
+}
+
 function parseTimeRange(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const match = /(\d+)\s*[天日]/.exec(value);
@@ -1529,7 +1752,8 @@ const ANSWER_SYSTEM_PROMPT = `你是一名严谨、细致的调研分析助手�
 - 补搜标记请单独占一行，格式为：[Need More Search: 关键词]。
 - 如果你抓取到的网页正文为空，或者提示“未找到信息”，请立刻使用 [Need More Search: 新的关键词] 发起补充搜索，去换其他权威媒体源（如百度百科、新闻网站）交叉验证。绝不允许在只抓取一次失败后就给出“没找到”的结论！
 - 如果题目询问某个人物的学历、履历或身份：先锁定最可能的候选人姓名，再必须补搜「姓名 + 学历 / 毕业院校」，即使不能完全确认，也要在答案中给出候选人的公开学历信息。
-- 如果题目问「最早提出者 / 首创者 / 创始人」，优先检索这些称谓，并核实被点名者的学历背景。
+- 如果题目问「最早提出者 / 首创者 / 创始人」，优先检索这些称谓，并注意文中出现的昵称、代称（如“孙哥”），补搜其全名并核实公开学历背景。
+- 如果检索结果中出现多个「提出者 / 创始人」候选人，请分别列出姓名、学历与证据来源，并说明证据最强的一位，不要只选一个而遗漏其他候选人。
 - 如果关键数字只出现在财报 / 公告里，补搜时加上「中期报告 / 年报 / 公告 PDF」，系统会自动下载并解析 PDF。
 - 如果题目需要生成文件，请在回答末尾先用一行 [Save File: 文件名] 标明文件名，紧接着输出完整内容的代码块（如 csv 或 json）；代码块之外仍保留简明结论；
 - CSV 必须用英文逗号分隔、每行列数一致；不要用 Markdown 表格冒充 CSV。`;
@@ -1734,8 +1958,16 @@ export class SimpleAgent {
     this.emit({ role: "assistant", content: reply });
 
     const plan = parsePlan(reply);
-    // 用户明确给出的链接优先于搜索结果，保证附件 / 参考页面会被读到。
-    let hits = mergeHits(directUrlHits(userMessage), await this.runPlan(plan));
+    // 港股财报题优先直接查 HKEXnews 官方公告 PDF；命中后跳过网页搜索，
+    // 避免第三方转载页/搜索跳转的证书问题触发平台反作弊拦截。
+    const hkexHits = await hkexReportHits(userMessage);
+    let hits: SearchHit[];
+    if (hkexHits.length) {
+      info("📄 已找到 HKEX 官方报告，跳过网页搜索，直接解析官方 PDF。");
+      hits = mergeHits(hkexHits, directUrlHits(userMessage));
+    } else {
+      hits = mergeHits(directUrlHits(userMessage), await this.runPlan(plan, userMessage));
+    }
 
     // 记录已经查过的关键词（含自动补全后的查询形式），用于拒绝重复的补充搜索。
     const attemptedQueries = new Set<string>();
@@ -1762,14 +1994,15 @@ export class SimpleAgent {
     }
 
     let answer = "";
+    let lastFetchFailureCount = 0;
+    const markerRe =
+      /^[ \t]*[\[【]\s*Need\s+More\s+Search\s*[:：]?\s*.+?\s*[\]】][ \t]*$/gm;
     // 下一轮只需要重新抓取「补充搜索」新增的结果，避免重复请求旧网页。
     let pendingHits = hits;
     // 跨轮次累积正文：补充搜索后仍然保留前几轮读到的关键页面。
     const fetchedByUrl = new Map<string, string>();
     const fetchedOrder: string[] = [];
     const attemptedFetch = new Set<string>();
-    // 一旦遇到 HTTPS/证书/网络层拦截，后续跳过所有网页抓取，直接用摘要作答。
-    let fetchDisabled = false;
     // 单次作答的正文预算，避免上下文过长拖慢模型。
     const CONTEXT_CHAR_BUDGET = 24_000;
     const PAGE_CHAR_LIMIT = 4_000;
@@ -1788,29 +2021,24 @@ export class SimpleAgent {
       const topHits = candidates.slice(0, pageBudget);
 
       let fetched: Array<{ title: string; url: string; result: FetchResult }> = [];
-      if (fetchDisabled) {
-        warn("  ⏭️  已跳过网页抓取（此前发生 HTTPS / 网络层拦截）。");
-      } else {
-        try {
-          const settled = await Promise.allSettled(
-            topHits.map(async (hit) => {
-              attemptedFetch.add(normalizeUrl(hit.url));
-              return { title: hit.title, url: hit.url, result: await fetchPage(hit.url, 4_000) };
-            }),
-          );
-          for (const outcome of settled) {
-            if (outcome.status === "fulfilled") {
-              fetched.push(outcome.value);
-            } else {
-              // 底层异常在 allSettled 里被吞掉，只记录并降级。
-              fetchDisabled = true;
-              warn(`  ⚠️ 并发抓取任务异常（已忽略）: ${describeError(outcome.reason)}`);
-            }
+      try {
+        const settled = await Promise.allSettled(
+          topHits.map(async (hit) => {
+            attemptedFetch.add(normalizeUrl(hit.url));
+            const timeout = /\.pdf(?:[?#]|$)/i.test(hit.url) ? 15_000 : 4_000;
+            return { title: hit.title, url: hit.url, result: await fetchPage(hit.url, timeout) };
+          }),
+        );
+        for (const outcome of settled) {
+          if (outcome.status === "fulfilled") {
+            fetched.push(outcome.value);
+          } else {
+            // 底层异常在 allSettled 里被吞掉，只记录并继续处理其他 URL。
+            warn(`  ⚠️ 并发抓取任务异常（已忽略）: ${describeError(outcome.reason)}`);
           }
-        } catch (exc) {
-          warn(`  ⚠️ 网页抓取阶段异常，已降级使用搜索摘要: ${describeError(exc)}`);
-          fetchDisabled = true;
         }
+      } catch (exc) {
+        warn(`  ⚠️ 网页抓取阶段异常，已降级使用搜索摘要: ${describeError(exc)}`);
       }
 
       let newContexts = 0;
@@ -1844,14 +2072,8 @@ export class SimpleAgent {
           success(`  ✅ [爬取成功] ${domainOf(url)} - ${title.slice(0, 20)}...`);
         } else {
           fetchFailureCount += 1;
-          if (FETCH_FATAL_ERROR_RE.test(result.error)) {
-            fetchDisabled = true;
-          }
           console.log(colored(`[Tool Result] <- web_fetch: ERROR (${result.error})`, BRIGHT_RED));
           warn(`  ⚠️ [爬取失败] ${domainOf(url)} - 使用搜索摘要替代 (${result.error})`);
-          if (fetchDisabled) {
-            warn("  ⚠️ 检测到 HTTPS / 网络层拦截，后续跳过网页抓取，直接让模型基于摘要作答。");
-          }
         }
       };
 
@@ -1877,27 +2099,25 @@ export class SimpleAgent {
         }
         if (discovered.length >= 2) break;
       }
-      if (!fetchDisabled && discovered.length) {
+      if (discovered.length) {
         info(`  🔗 发现 ${discovered.length} 个 PDF / 公告链接，继续抓取正文...`);
         let linked: Array<{ title: string; url: string; result: FetchResult }> = [];
         try {
           const linkedSettled = await Promise.allSettled(
             discovered.map(async (url) => {
               attemptedFetch.add(normalizeUrl(url));
-              return { title: `PDF/公告: ${domainOf(url)}`, url, result: await fetchPage(url, 4_000) };
+              return { title: `PDF/公告: ${domainOf(url)}`, url, result: await fetchPage(url, 12_000) };
             }),
           );
           for (const outcome of linkedSettled) {
             if (outcome.status === "fulfilled") {
               linked.push(outcome.value);
             } else {
-              fetchDisabled = true;
               warn(`  ⚠️ 链接扩展任务异常（已忽略）: ${describeError(outcome.reason)}`);
             }
           }
         } catch (exc) {
           warn(`  ⚠️ 链接扩展抓取异常（已忽略）: ${describeError(exc)}`);
-          fetchDisabled = true;
         }
         for (const item of linked) {
           try {
@@ -1936,16 +2156,21 @@ export class SimpleAgent {
           fetchedContexts,
           images,
           fetchFailureCount,
+          round >= MAX_FOLLOW_UP_ROUNDS,
         );
+        lastFetchFailureCount = fetchFailureCount;
       } catch (exc) {
-        this.session.add("assistant", reply);
         error(`⚠️  [回答生成失败] ${describeError(exc)}`);
-        return reply;
+        const previous = answer.replace(markerRe, "").trim();
+        if (previous) {
+          this.session.add("assistant", previous);
+          return previous;
+        }
+        return await this.emergencyAnswer(userMessage, plan, hits, images, exc);
       }
 
       if (!answer.trim()) {
-        this.session.add("assistant", reply);
-        return reply;
+        return await this.emergencyAnswer(userMessage, plan, hits, images, "空回答");
       }
 
       // ==== 多轮工具调用：模型认为信息不足时自动补充搜索 ====
@@ -1983,8 +2208,30 @@ export class SimpleAgent {
     }
 
     // 去掉模型可能残留的「需要补充搜索」标记，避免展示给用户。
-    const finalAnswer =
-      answer.replace(/^[ \t]*\[Need More Search:\s*.+?\][ \t]*$/gm, "").trim() || answer;
+    let finalAnswer = answer.replace(markerRe, "").trim();
+    if (!finalAnswer) {
+      // 最后一轮仍只输出补搜标记：强制再生成一次最终答案（禁止再要求补搜）。
+      const fallbackContexts = fetchedOrder
+        .map((key) => fetchedByUrl.get(key))
+        .filter((item): item is string => Boolean(item));
+      try {
+        finalAnswer = await this.answerWithResults(
+          userMessage,
+          plan,
+          hits,
+          fallbackContexts,
+          images,
+          lastFetchFailureCount,
+          true,
+        );
+        finalAnswer = finalAnswer.replace(markerRe, "").trim();
+      } catch {
+        finalAnswer = "";
+      }
+      if (!finalAnswer) {
+        finalAnswer = "无法从现有检索结果中确认该信息，请以题目要求的来源为准。";
+      }
+    }
     this.session.add("assistant", finalAnswer);
     return finalAnswer;
   }
@@ -2035,8 +2282,8 @@ export class SimpleAgent {
     return fresh.sort((a, b) => {
       const weightA = sourceWeight(domainOf(a.url));
       const weightB = sourceWeight(domainOf(b.url));
-      const adjustedA = (a.score ?? 0) + (weightA === 0 ? 0.08 : 0);
-      const adjustedB = (b.score ?? 0) + (weightB === 0 ? 0.08 : 0);
+      const adjustedA = (a.score ?? 0) + (weightA === 0 ? 0.08 : 0) + reportBoost(a);
+      const adjustedB = (b.score ?? 0) + (weightB === 0 ? 0.08 : 0) + reportBoost(b);
       return adjustedB - adjustedA || weightA - weightB;
     });
   }
@@ -2049,6 +2296,8 @@ export class SimpleAgent {
     fetchedContexts: string[],
     images: string[] = [],
     fetchFailures = 0,
+    forceFinal = false,
+    timeoutMs?: number,
   ): Promise<string> {
     const goal = plan?.goal;
     const parts: string[] = [`用户的问题：${userMessage}`];
@@ -2081,6 +2330,12 @@ export class SimpleAgent {
           "换其他权威媒体源（如百度百科、新闻网站）交叉验证。",
       );
     }
+    if (forceFinal) {
+      parts.push(
+        "这是最后一轮作答：绝对不要再输出 [Need More Search] 标记，也不要继续搜索。" +
+          "请基于以上所有信息给出最终答案；无法确认的内容明确写“无法确认”，不要编造。",
+      );
+    }
     parts.push("\n\n请综合以上信息回答问题，并**使用 Markdown 表格或列表排版**，以便于阅读。");
 
     const systemPrompt = this.fileOutputs
@@ -2098,7 +2353,7 @@ export class SimpleAgent {
           { role: "system", content: systemPrompt },
           { role: "user", content },
         ],
-        { temperature: 0.2 },
+        { temperature: 0.2, ...(timeoutMs ? { timeoutMs } : {}) },
       );
     } catch (exc) {
       if (!images.length) throw exc;
@@ -2108,9 +2363,42 @@ export class SimpleAgent {
           { role: "system", content: systemPrompt },
           { role: "user", content: text },
         ],
-        { temperature: 0.2 },
+        { temperature: 0.2, ...(timeoutMs ? { timeoutMs } : {}) },
       );
     }
+  }
+
+  /** 回答生成失败/为空时的兜底：用现有检索结果强制生成一次最终答案，绝不返回采集计划 JSON。 */
+  private async emergencyAnswer(
+    userMessage: string,
+    plan: Plan | null,
+    hits: SearchHit[],
+    images: string[],
+    cause: unknown,
+  ): Promise<string> {
+    const markerRe = /^[ \t]*[\[【]\s*Need\s+More\s+Search\s*[:：]?\s*.+?\s*[\]】][ \t]*$/gm;
+    try {
+      const fallback = await this.answerWithResults(
+        userMessage,
+        plan,
+        hits,
+        [],
+        images,
+        0,
+        true,
+        25_000,
+      );
+      const cleaned = fallback.replace(markerRe, "").trim();
+      if (cleaned) {
+        this.session.add("assistant", cleaned);
+        return cleaned;
+      }
+    } catch {
+      // ignore
+    }
+    const text = `无法完成最终回答（${describeError(cause)}）。已检索到 ${hits.length} 条结果，但未能生成总结。`;
+    this.session.add("assistant", text);
+    return text;
   }
 
   /** 把检索结果格式化成带序号、可标注来源的纯文本上下文。 */
@@ -2128,7 +2416,7 @@ export class SimpleAgent {
     return blocks.join("\n\n");
   }
 
-  private async runPlan(plan: Plan | null): Promise<SearchHit[]> {
+  private async runPlan(plan: Plan | null, userMessage = ""): Promise<SearchHit[]> {
     if (!plan || Object.keys(plan).length === 0) {
       error("⚠️  [规划失败] 模型没有返回合法的 JSON 采集计划。");
       return [];
@@ -2168,6 +2456,15 @@ export class SimpleAgent {
       queries.push(query);
     };
     for (const keyword of keywords) addQuery(keyword);
+    // 财报 / 业绩类题目把确定性报告检索放在最前面，避免被随机关键词挤出前 3 条。
+    const reportQuery = reportQueryFromPrompt(userMessage);
+    if (reportQuery && !seenQueries.has(reportQuery.toLowerCase())) {
+      const existing = queries.slice();
+      queries.length = 0;
+      seenQueries.clear();
+      addQuery(reportQuery);
+      for (const query of existing) addQuery(query);
+    }
 
     // 预检限时 60 秒：最多执行前 3 条查询，避免并发搜索拖慢整体耗时。
     const activeQueries = queries.slice(0, 3);
@@ -2240,8 +2537,8 @@ export class SimpleAgent {
     const ordered = [...unique.values()].sort((a, b) => {
       const weightA = sourceWeight(domainOf(a.url));
       const weightB = sourceWeight(domainOf(b.url));
-      const adjustedA = (a.score ?? 0) + (weightA === 0 ? 0.08 : 0);
-      const adjustedB = (b.score ?? 0) + (weightB === 0 ? 0.08 : 0);
+      const adjustedA = (a.score ?? 0) + (weightA === 0 ? 0.08 : 0) + reportBoost(a);
+      const adjustedB = (b.score ?? 0) + (weightB === 0 ? 0.08 : 0) + reportBoost(b);
       return adjustedB - adjustedA || weightA - weightB;
     });
     const { kept, removed } = dedupeNearTitles(ordered);
