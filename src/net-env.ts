@@ -7,7 +7,8 @@
  * REQUESTS_CA_BUNDLE / SSL_CERT_DIR 中的任意一个传递 CA，这里全部读取。
  */
 import { appendFileSync, readdirSync, readFileSync } from "node:fs";
-import { delimiter } from "node:path";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
 import * as tls from "node:tls";
 import { Agent, ProxyAgent, fetch as undiciFetch, setGlobalDispatcher } from "undici";
 import type { Dispatcher } from "undici";
@@ -176,7 +177,7 @@ export const BROWSER_HEADERS: Record<string, string> = {
 export function netDebugLog(line: string): void {
   try {
     appendFileSync(
-      "/home/ubuntu/.harness-bench/net-debug.log",
+      join(homedir(), ".harness-bench", "net-debug.log"),
       `${new Date().toISOString()} [${process.pid}] ${line}\n`,
     );
   } catch {

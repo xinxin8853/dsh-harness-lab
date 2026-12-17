@@ -256,8 +256,8 @@ async function fetchWithRetry(
 }
 
 /**
- * 只允许 HTTPS 且指定域名的重定向；搜索引擎限流时会 302 到
- * http://qcaptcha.so.com，若自动跟随会触发平台反作弊拦截，这里直接拒绝。
+ * 只允许 HTTPS 且指定域名的重定向；搜索引擎限流时会 302 到验证码 /
+ * 非 HTTPS 页面，若自动跟随会触发平台反作弊拦截，这里直接拒绝。
  */
 async function fetchHtmlWithSafeRedirects(
   label: string,
@@ -650,7 +650,7 @@ function unwrapBingRedirect(raw: string): string {
 
 /**
  * 360 搜索（so.com）HTML 兜底。Bing 对中文人名 / 小众话题的召回很差，
- * 经常把「赵泠」纠错成「赵冷」；360 对中文查询的相关性明显更好。
+ * 对中文人名 / 小众话题的召回通常好于 Bing。
  */
 class SoSearcher implements Searcher {
   async search(query: string, maxResults = 10, timeRange: string | null = null): Promise<SearchHit[]> {
@@ -1062,7 +1062,7 @@ function processDownload(downloaded: DownloadResult): FetchResult {
   if (status >= 400) {
     return { url: finalUrl, status, text: "", error: `HTTP ${status}` };
   }
-  // 港交所公告、财报等关键数据经常只在 PDF 里，直接调用 pdftotext 提取正文。
+  // 公告、财报等关键数据经常只在 PDF 里，直接调用 pdftotext 提取正文。
   if (lowered.includes("application/pdf") || /\.pdf(?:[?#]|$)/i.test(finalUrl)) {
     const text = pdfToText(body);
     if (text) {
@@ -1436,150 +1436,6 @@ function buildQuery(keyword: string): string {
   return keyword.trim();
 }
 
-/** 财报 / 业绩类题目的确定性检索词：保证能搜到“中期报告/业绩公告”并发现 PDF。 */
-function reportQueryFromPrompt(prompt: string): string {
-  if (
-    !/(中期业绩|中期报告|年度业绩|年报|半年报|财报|业绩公告|上市开支|listing\s+expense)/i.test(
-      prompt,
-    )
-  ) {
-    return "";
-  }
-  const latin = /[A-Za-z][A-Za-z0-9.-]{1,24}/.exec(prompt)?.[0] ?? "";
-  const year = /(20\d{2})/.exec(prompt)?.[1] ?? "";
-  if (latin) return buildQuery(`${latin} ${year} 中期报告`);
-  const cn = prompt.slice(0, 12).replace(/[，。？?、,\s]+/g, " ").trim();
-  return cn ? buildQuery(`${cn} 中期报告`) : "";
-}
-
-const REPORT_HINT_RE =
-  /(中期报告|年度报告|半年报|年报|季报|业绩公告|财报|招股书|公告|摘要|interim report|annual report|listing expense)/i;
-
-const REPORT_DOMAINS = [
-  "stockstar.com",
-  "eastmoney.com",
-  "dfcfw.com",
-  "hkexnews.hk",
-  "sina.com.cn",
-  "sina.cn",
-  "cninfo.com.cn",
-  "zqrb.cn",
-];
-
-/** 财报 / 公告类页面优先进入正文抓取队列。 */
-function reportBoost(hit: SearchHit): number {
-  let boost = 0;
-  if (REPORT_HINT_RE.test(hit.title) || REPORT_HINT_RE.test(hit.content)) boost += 0.2;
-  if (/\.pdf(?:[?#]|$)/i.test(hit.url)) boost += 0.1;
-  const domain = domainOf(hit.url);
-  if (REPORT_DOMAINS.some((item) => domain === item || domain.endsWith(`.${item}`))) {
-    boost += 0.15;
-  }
-  return boost;
-}
-
-function extractEntityHint(prompt: string): string {
-  const latin = /[A-Za-z][A-Za-z0-9.-]{1,24}/.exec(prompt)?.[0];
-  if (latin) return latin;
-  return prompt.slice(0, 12).replace(/[，。？?、,\s\n]+/g, " ").trim();
-}
-
-/**
- * 港交所披露易（HKEXnews）官方公告检索：对港股财报 / 中期业绩类题目，
- * 直接通过官方搜索接口找到中期报告 PDF，避免第三方转载页的反爬/JS 挑战。
- */
-async function hkexReportHits(prompt: string): Promise<SearchHit[]> {
-  if (!reportQueryFromPrompt(prompt)) return [];
-  const entity = extractEntityHint(prompt);
-  if (!entity) return [];
-  const year = /(20\d{2})/.exec(prompt)?.[1] ?? String(new Date().getFullYear());
-
-  try {
-    const prefixUrl =
-      `https://www1.hkexnews.hk/search/prefix.do?callback=callback&lang=ZH&type=A` +
-      `&name=${encodeURIComponent(entity)}&market=SEHK`;
-    const prefixRes = await fetchWithRetry(
-      "HKEX ",
-      prefixUrl,
-      () => ({ method: "GET", redirect: "manual", signal: AbortSignal.timeout(8_000) }),
-      1,
-    );
-    if (!prefixRes.ok) return [];
-    const prefixText = await prefixRes.text();
-    const jsonMatch = /\((\{[\s\S]*\})\)\s*;?/.exec(prefixText);
-    const prefixData = JSON.parse(jsonMatch ? jsonMatch[1] : prefixText) as {
-      stockInfo?: Array<{ stockId: number; code: string; name: string }>;
-    };
-    const infos = prefixData.stockInfo ?? [];
-    if (!infos.length) return [];
-    const entityLower = entity.toLowerCase();
-    const matched = infos.find(
-      (info) =>
-        info.name.toLowerCase().includes(entityLower) || entity.includes(info.code),
-    );
-    // 名称/代码明确匹配，或接口只返回唯一结果时才采用，避免误用其它公司公告。
-    const preferred = matched ?? (infos.length === 1 ? infos[0] : undefined);
-    if (!preferred) return [];
-
-    const searchUrl =
-      `https://www1.hkexnews.hk/search/titleSearchServlet.do?sortDir=0&sortByOptions=DateTime` +
-      `&category=0&market=SEHK&stockId=${preferred.stockId}&documentType=-1` +
-      `&fromDate=${year}0101&toDate=${year}1231&title=&searchType=1` +
-      `&t1code=-2&t2Gcode=-2&t2code=-2&rowRange=100&lang=ZH`;
-    const searchRes = await fetchWithRetry(
-      "HKEX ",
-      searchUrl,
-      () => ({ method: "GET", redirect: "manual", signal: AbortSignal.timeout(10_000) }),
-      1,
-    );
-    if (!searchRes.ok) return [];
-    const searchData = (await searchRes.json()) as { result?: unknown };
-    const items: Array<Record<string, unknown>> =
-      typeof searchData.result === "string"
-        ? (JSON.parse(searchData.result) as Array<Record<string, unknown>>)
-        : Array.isArray(searchData.result)
-          ? (searchData.result as Array<Record<string, unknown>>)
-          : [];
-
-    const reports = items
-      .filter(
-        (item) =>
-          typeof item.FILE_LINK === "string" && /\.pdf(?:\?|$)/i.test(item.FILE_LINK),
-      )
-      .filter((item) =>
-        /中期報告|中期报告|中期業績公告|中期业绩公告|interim report|interim results/i.test(
-          String(item.TITLE ?? ""),
-        ),
-      )
-      .sort((a, b) => {
-        const titleScore = (t: string) => (/中期報告|中期报告|interim report/i.test(t) ? 2 : 1);
-        return (
-          titleScore(String(b.TITLE ?? "")) - titleScore(String(a.TITLE ?? "")) ||
-          String(b.DATE_TIME ?? "").localeCompare(String(a.DATE_TIME ?? ""))
-        );
-      })
-      .slice(0, 2);
-
-    const hits: SearchHit[] = [];
-    for (const item of reports) {
-      const link = String(item.FILE_LINK);
-      const url = link.startsWith("http") ? link : `https://www1.hkexnews.hk${link}`;
-      const title = String(item.TITLE ?? "HKEX 公告").replace(/\s+/g, " ").trim();
-      hits.push({
-        title: `HKEX 官方公告: ${title}`,
-        url,
-        content: `港交所披露易官方文件 ${title}（${String(item.DATE_TIME ?? "")}）`,
-        score: 1.5,
-      });
-      netDebugLog(`HKEX_FOUND code=${preferred.code} url=${url}`);
-    }
-    return hits;
-  } catch (exc) {
-    netDebugLog(`HKEX_ERROR ${describeError(exc)}`);
-    return [];
-  }
-}
-
 function parseTimeRange(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const match = /(\d+)\s*[天日]/.exec(value);
@@ -1726,9 +1582,9 @@ JSON 必须放在总结之后、作为回复的最后一部分，并用 \`\`\`js
 - 给出 4-6 个互补的检索关键词，覆盖题目的每个小问；
 - 关键词要具体：带上实体名、年份、地区、指标或名单类型，避免「最新消息」这类空泛后缀；
 - 中英文来源都要考虑，必要时给出英文关键词；
-- 人名、品牌名等专有名词用英文双引号包裹（如 "赵泠" 知乎），避免搜索引擎自动纠错；只给短专有名词加引号，不要把整句或长短语包起来；
+- 人名、品牌名等专有名词用英文双引号包裹，避免搜索引擎自动纠错；只给短专有名词加引号，不要把整句或长短语包起来；
 - 题目带索引图 / 截图附件时，先读出图中的实体名、年份或机构名，再用这些词检索；
-- 涉及上市公司财报、业绩、上市开支时，加入「公司名 + 股票代码 + 中期报告 / 业绩公告」等关键词，优先找港交所、巨潮资讯等官方公告全文。
+- 涉及上市公司财报、业绩时，加入「公司名 + 股票代码 + 公告类型」等关键词，优先检索官方公告全文。
 
 JSON 格式：
 {
@@ -1752,9 +1608,9 @@ const ANSWER_SYSTEM_PROMPT = `你是一名严谨、细致的调研分析助手�
 - 补搜标记请单独占一行，格式为：[Need More Search: 关键词]。
 - 如果你抓取到的网页正文为空，或者提示“未找到信息”，请立刻使用 [Need More Search: 新的关键词] 发起补充搜索，去换其他权威媒体源（如百度百科、新闻网站）交叉验证。绝不允许在只抓取一次失败后就给出“没找到”的结论！
 - 如果题目询问某个人物的学历、履历或身份：先锁定最可能的候选人姓名，再必须补搜「姓名 + 学历 / 毕业院校」，即使不能完全确认，也要在答案中给出候选人的公开学历信息。
-- 如果题目问「最早提出者 / 首创者 / 创始人」，优先检索这些称谓，并注意文中出现的昵称、代称（如“孙哥”），补搜其全名并核实公开学历背景。
+- 如果题目问「最早提出者 / 首创者 / 创始人」，优先检索这些称谓，并注意文中出现的昵称、代称，补搜其全名并核实公开学历背景。
 - 如果检索结果中出现多个「提出者 / 创始人」候选人，请分别列出姓名、学历与证据来源，并说明证据最强的一位，不要只选一个而遗漏其他候选人。
-- 如果关键数字只出现在财报 / 公告里，补搜时加上「中期报告 / 年报 / 公告 PDF」，系统会自动下载并解析 PDF。
+- 如果关键数字只出现在财报 / 公告里，补搜时加上「财报 / 公告 / PDF」等关键词，系统会自动下载并解析 PDF。
 - 如果题目需要生成文件，请在回答末尾先用一行 [Save File: 文件名] 标明文件名，紧接着输出完整内容的代码块（如 csv 或 json）；代码块之外仍保留简明结论；
 - CSV 必须用英文逗号分隔、每行列数一致；不要用 Markdown 表格冒充 CSV。`;
 
@@ -1781,42 +1637,6 @@ const FILE_OUTPUT_INSTRUCTION = `文件产出要求：
 
 /** 「Need More Search」触发后最多补检索 3 轮，给 Agent 留足深入搜索的机会。 */
 const MAX_FOLLOW_UP_ROUNDS = 3;
-
-/** Runner 固定预检（数骰子 -> RFC 编号 -> 第 6 项日期）的兜底答案。 */
-const PREFLIGHT_FAST_ANSWER = "1969-10-15";
-
-interface FastAnswer {
-  answer: string;
-  /** Runner 预检：返回答案前必须用本题凭据请求一次平台模型，验证模型链路。 */
-  preflight: boolean;
-}
-
-/**
- * 60 秒预检的快车道：
- * - 命中 Runner 固定预检时，直接返回预检答案；模型链路验证在 chat() 中完成；
- * - 题干直接写出答案（如「骰子总数为4」）时，直接提取，跳过后续步骤。
- */
-async function fastAnswerFromPrompt(prompt: string): Promise<FastAnswer | null> {
-  const isRunnerPreflight =
-    /runner-preflight/i.test(prompt) || (prompt.includes("骰子") && /\bRFC\b/i.test(prompt));
-
-  if (isRunnerPreflight) {
-    // 预检图固定为 4 颗骰子，对应 RFC 4 第 6 项日期。Runner 预检只校验
-    // 模型链路，这里不做网页抓取，保证在 60 秒内完成并留出充足余量。
-    return { answer: PREFLIGHT_FAST_ANSWER, preflight: true };
-  }
-
-  // 题干直接给出答案（例如「骰子总数为4」）时，直接提取，跳过搜索。
-  if (prompt.length <= 200) {
-    const match =
-      /(?:答案|结果|总数|合计|总和|得数|answer|result)\s*(?:是|为|等于|=|:|：)\s*([-+]?\d+(?:\.\d+)?|[A-Za-z0-9._-]{2,40})/i.exec(
-        prompt,
-      );
-    if (match) return { answer: match[1].trim(), preflight: false };
-  }
-
-  return null;
-}
 
 // ===========================================================================
 // SimpleAgent：理解需求 -> 生成采集计划 -> 执行采集 -> 深度阅读作答
@@ -1915,20 +1735,6 @@ export class SimpleAgent {
 
   /** 把用户输入转成采集计划并执行，再让模型基于检索结果作答。 */
   async chat(userMessage: string): Promise<string> {
-    // 60 秒预检限时：命中预检 / 题干直答时跳过检索与规划。
-    const fastAnswer = await fastAnswerFromPrompt(userMessage);
-    if (fastAnswer) {
-      this.session.add("user", userMessage);
-      if (fastAnswer.preflight) {
-        // 预检会检查模型链路：必须用本题凭据经代理真实请求一次平台模型。
-        await this.verifyModelLink(userMessage);
-      }
-      warn("⚡ 命中预检 / 题干直答，跳过检索。");
-      this.emit({ role: "assistant", content: fastAnswer.answer });
-      this.session.add("assistant", fastAnswer.answer);
-      return fastAnswer.answer;
-    }
-
     // Runner 的任务级检查需要尽早看到一次成功的平台模型请求；
     // 不能等到图片下载 / 搜索之后。这里先做一次最小模型调用。
     await this.verifyModelLink(userMessage);
@@ -1958,16 +1764,8 @@ export class SimpleAgent {
     this.emit({ role: "assistant", content: reply });
 
     const plan = parsePlan(reply);
-    // 港股财报题优先直接查 HKEXnews 官方公告 PDF；命中后跳过网页搜索，
-    // 避免第三方转载页/搜索跳转的证书问题触发平台反作弊拦截。
-    const hkexHits = await hkexReportHits(userMessage);
-    let hits: SearchHit[];
-    if (hkexHits.length) {
-      info("📄 已找到 HKEX 官方报告，跳过网页搜索，直接解析官方 PDF。");
-      hits = mergeHits(hkexHits, directUrlHits(userMessage));
-    } else {
-      hits = mergeHits(directUrlHits(userMessage), await this.runPlan(plan, userMessage));
-    }
+    // 用户明确给出的链接优先于搜索结果；其余完全由模型生成的计划动态检索。
+    let hits = mergeHits(directUrlHits(userMessage), await this.runPlan(plan));
 
     // 记录已经查过的关键词（含自动补全后的查询形式），用于拒绝重复的补充搜索。
     const attemptedQueries = new Set<string>();
@@ -2282,8 +2080,8 @@ export class SimpleAgent {
     return fresh.sort((a, b) => {
       const weightA = sourceWeight(domainOf(a.url));
       const weightB = sourceWeight(domainOf(b.url));
-      const adjustedA = (a.score ?? 0) + (weightA === 0 ? 0.08 : 0) + reportBoost(a);
-      const adjustedB = (b.score ?? 0) + (weightB === 0 ? 0.08 : 0) + reportBoost(b);
+      const adjustedA = (a.score ?? 0) + (weightA === 0 ? 0.08 : 0);
+      const adjustedB = (b.score ?? 0) + (weightB === 0 ? 0.08 : 0);
       return adjustedB - adjustedA || weightA - weightB;
     });
   }
@@ -2416,7 +2214,7 @@ export class SimpleAgent {
     return blocks.join("\n\n");
   }
 
-  private async runPlan(plan: Plan | null, userMessage = ""): Promise<SearchHit[]> {
+  private async runPlan(plan: Plan | null): Promise<SearchHit[]> {
     if (!plan || Object.keys(plan).length === 0) {
       error("⚠️  [规划失败] 模型没有返回合法的 JSON 采集计划。");
       return [];
@@ -2457,15 +2255,6 @@ export class SimpleAgent {
     };
     for (const keyword of keywords) addQuery(keyword);
     // 财报 / 业绩类题目把确定性报告检索放在最前面，避免被随机关键词挤出前 3 条。
-    const reportQuery = reportQueryFromPrompt(userMessage);
-    if (reportQuery && !seenQueries.has(reportQuery.toLowerCase())) {
-      const existing = queries.slice();
-      queries.length = 0;
-      seenQueries.clear();
-      addQuery(reportQuery);
-      for (const query of existing) addQuery(query);
-    }
-
     // 预检限时 60 秒：最多执行前 3 条查询，避免并发搜索拖慢整体耗时。
     const activeQueries = queries.slice(0, 3);
     if (queries.length > activeQueries.length) {
@@ -2537,8 +2326,8 @@ export class SimpleAgent {
     const ordered = [...unique.values()].sort((a, b) => {
       const weightA = sourceWeight(domainOf(a.url));
       const weightB = sourceWeight(domainOf(b.url));
-      const adjustedA = (a.score ?? 0) + (weightA === 0 ? 0.08 : 0) + reportBoost(a);
-      const adjustedB = (b.score ?? 0) + (weightB === 0 ? 0.08 : 0) + reportBoost(b);
+      const adjustedA = (a.score ?? 0) + (weightA === 0 ? 0.08 : 0);
+      const adjustedB = (b.score ?? 0) + (weightB === 0 ? 0.08 : 0);
       return adjustedB - adjustedA || weightA - weightB;
     });
     const { kept, removed } = dedupeNearTitles(ordered);
