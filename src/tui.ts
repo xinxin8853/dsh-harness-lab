@@ -1615,28 +1615,52 @@ function compressImageBytes(
   body: Uint8Array,
   mime: string,
 ): { body: Uint8Array; mime: string } {
-  if (body.byteLength <= 300 * 1024) return { body, mime };
   const script = [
     "import sys, io",
     "from PIL import Image",
     "raw = sys.stdin.buffer.read()",
-    "im = Image.open(io.BytesIO(raw)).convert('RGB')",
-    "im.thumbnail((1080, 1600))",
+    "im = Image.open(io.BytesIO(raw))",
+    "fmt = (im.format or 'PNG').upper()",
+    "if fmt == 'JPG': fmt = 'JPEG'",
+    "w, h = im.size",
+    "changed = False",
+    "if 150 <= max(w, h) < 900:",
+    "    scale = min(2.0, 1600.0 / max(w, h))",
+    "    if scale > 1.05:",
+    "        im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)",
+    "        changed = True",
+    "if max(im.size) > 1600 or len(raw) > 300 * 1024:",
+    "    im.thumbnail((1080, 1600))",
+    "    changed = True",
+    "if not changed:",
+    "    sys.stdout.buffer.write(raw)",
+    "    sys.exit(0)",
     "out = io.BytesIO()",
-    "im.save(out, 'JPEG', quality=85, optimize=True)",
+    "if fmt == 'JPEG':",
+    "    im.convert('RGB').save(out, 'JPEG', quality=88, optimize=True)",
+    "elif fmt == 'WEBP':",
+    "    im.save(out, 'WEBP', quality=88)",
+    "else:",
+    "    im.save(out, 'PNG', optimize=True)",
     "sys.stdout.buffer.write(out.getvalue())",
   ].join("\n");
   try {
-    const compressed = execFileSync("python3", ["-c", script], {
+    const processed = execFileSync("python3", ["-c", script], {
       input: Buffer.from(body),
       maxBuffer: 12 * 1024 * 1024,
       timeout: 8_000,
     });
-    if (compressed.byteLength > 0) {
-      return { body: new Uint8Array(compressed), mime: "image/jpeg" };
+    if (processed.byteLength > 0) {
+      const lowerMime = mime.toLowerCase();
+      const outMime = lowerMime.includes("png") || lowerMime.includes("gif")
+        ? "image/png"
+        : lowerMime.includes("webp")
+          ? "image/webp"
+          : "image/jpeg";
+      return { body: new Uint8Array(processed), mime: outMime };
     }
   } catch (exc) {
-    netDebugLog(`IMG_COMPRESS_ERROR ${describeError(exc)}`);
+    netDebugLog(`IMG_PREP_ERROR ${describeError(exc)}`);
   }
   return { body, mime };
 }
@@ -2032,11 +2056,22 @@ function staleListPageWarning(text: string, pageUrl = ""): string {
   } catch {
     // ignore
   }
+  const today = new Date().toISOString().slice(0, 10);
   const titleHint = text.trim().split(/\s+/)[0]?.slice(0, 20) ?? "";
   const searchHint = host
     ? `可尝试搜索 "site:${host} ${titleHint} list" 或 "${host} ${titleHint} 最新" 查找官网新版栏目入口；`
     : "";
-  return `\n\n[页面提示：该列表页显示的最新条目日期为 ${latest}，距今约 ${ageDays} 天，可能是已停止更新的旧版栏目；${searchHint}请比较并寻找最近仍在更新的同名栏目（核对最新发布日期与总记录数）后再统计。]`;
+  return `\n\n[页面提示：今天是 ${today}，该列表页显示的最新条目日期仅为 ${latest}，距今约 ${ageDays} 天，很可能已停止更新，不应直接当作当前维护栏目统计；${searchHint}请比较并寻找最近仍在更新的同名栏目（核对最新发布日期与总记录数）后再统计。]`;
+}
+
+function summarizeListPage(text: string): string {
+  const countMatch = /(?:总共|共)\s*(\d+)\s*(?:条|记录)/.exec(text);
+  const dates = Array.from(text.matchAll(/20\d{2}-\d{2}-\d{2}/g), (m) => m[0]).sort();
+  const latest = dates.length ? dates[dates.length - 1] : "";
+  const parts: string[] = [];
+  if (latest) parts.push(`最新日期 ${latest}`);
+  if (countMatch) parts.push(`记录数 ${countMatch[1]}`);
+  return parts.join("，");
 }
 
 function imagePart(dataUrl: string): ImagePart {
@@ -2474,7 +2509,7 @@ const TOOL_SYSTEM_PROMPT = `你是一名严谨的网络调研助手。今天是 
 2. 不要只看搜索摘要：对最相关的 2-4 条结果调用 web_fetch 阅读正文后再下结论。
 3. 当问题涉及机构或公司的公开文件、报告或公告时，优先检索官方原文或原始披露页面，不要只依赖新闻摘要；可以尝试用「主体名称/代码 + 年份 + 报告或公告类型 + 交易所或披露平台 + 全文/PDF」等组合检索，并优先打开标题含「报告/公告/摘要」的结果；web_fetch 返回的页面内 PDF/文件链接可继续调用 web_fetch。
 4. 如果检索结果中出现人名、昵称或机构名，可继续检索其全名与公开背景信息；涉及社交平台主页字段（如年龄、所在地、简介）时，可检索该账号的公开资料页、新闻转载页或第三方数据监测平台（如热浪数据、新榜、飞瓜数据、蝉妈妈等）的公开详情页摘要，并注意区分主页自填信息与第三方推断。若搜索摘要中出现同时涉及目标昵称与所问字段的第三方资料页，应优先查看/抓取该页或仔细阅读摘要；题目问了多个字段时，尽量分别给出每个字段，不要因其中一个字段难查就完全放弃。
-5. 对同一个问题尝试 2-3 组不同角度的关键词（如全称/简称、英文名、年份、公告或报告类型等）；多次检索无果时，换用更具体的关键词或直接抓取相关页面，不要重复提交相同搜索。
+5. 对同一个问题尝试 2-3 组不同角度的关键词（如全称/简称、英文名、年份、公告或报告类型等）；多次检索无果时，换用更具体的关键词或直接抓取相关页面，不要重复提交相同搜索。当多个来源指向不同领域或不同结论时，应分别检索各假设并比较证据强度，不要只围绕先入为主的判断反复换词搜索。
 6. 统计或计数类问题要按时间范围筛选并逐页查看列表，注意页面内的分页/下一页链接，不能只看第一页。若分页列表按时间倒序且页数很多，先用首页和中间页确认日期与页码的对应关系，用二分法/跳跃式读取定位目标时间段所在的页码（页面内的分页链接可直接使用），再抓取覆盖目标时间段的全部页面逐条核对计数，不要只凭抽样的几页估算。必须一直翻到时间范围两端都确认边界（较早一侧的相邻页日期已早于区间起点，较晚一侧也确认区间之后的首条），不能停在中间只报告已读页数量或下界。如果某个栏目页只显示近期条目或没有归档，注意从首页导航、页面内相关链接或检索结果中寻找完整历史列表入口，不要因某一页查不到就断定数量为 0。同一栏目若有改版前后的多个列表入口，应核对最新发布日期与记录总数：如果某入口的最新条目日期明显早于当前日期（例如已停更数月），应视为旧版入口，继续通过站点导航、搜索或页面链接寻找最近仍有更新的当前栏目，并在答案中说明所用栏目地址。若确认存在新旧两个官方列表入口且统计结果不同，请在答案中同时说明当前栏目与旧栏目的口径和条数。
 7. 如果 web_fetch 返回的正文被截断，可带 offset 参数继续读取后续内容。
 8. 社交平台主页或原帖若禁止抓取，不要反复重试同一站点；可改用检索寻找该账号或帖子在新闻门户、内容聚合站的文字/图片备份页（镜像页也可用 web_fetch 打开），镜像页中的榜单截图/配图可用 web_fetch 读取图片内容。若在第三方转载页/摘要中找到榜单帖的日期、标题或正文句式，可再用这些原文短语精确检索原帖详情页或镜像详情页（例如用 site:镜像域名 + 账号名/短语，或给标题短语加引号）；若找到包含榜单截图的详情页，务必继续用 web_fetch 读取页面内的图片链接。也可依据搜索摘要或其他公开报道作答，并说明无法确认的部分。
@@ -2924,6 +2959,14 @@ export class SimpleAgent {
                   if (u.hostname.toLowerCase() !== pageHost.toLowerCase()) continue;
                   if (!/\/list\.htm/i.test(u.pathname)) continue;
                   if (normalizeUrl(hit.url) === normalizeUrl(result.url || url)) continue;
+                  const requiredTitle = titleHint.split(/\s+/)[0] ?? "";
+                  if (
+                    requiredTitle.length >= 2 &&
+                    requiredTitle.length <= 12 &&
+                    !`${hit.title} ${hit.content}`.includes(requiredTitle)
+                  ) {
+                    continue;
+                  }
                   const line = `- ${hit.title || "列表页"} — ${hit.url}`;
                   if (!foundLines.includes(line)) foundLines.push(line);
                   if (foundLines.length >= 5) break;
@@ -2936,7 +2979,23 @@ export class SimpleAgent {
             }
           }
           if (foundLines.length) {
-            staleCandidates = `\n\n[自动检索到的同站候选列表入口，请打开核对最新发布日期与记录总数：\n${foundLines.join("\n")}\n]`;
+            const enriched: string[] = [];
+            for (const line of foundLines.slice(0, 4)) {
+              const urlMatch = / — (https?:\/\/\S+)$/.exec(line);
+              if (!urlMatch) {
+                enriched.push(line);
+                continue;
+              }
+              const candidateUrl = urlMatch[1];
+              try {
+                const candidateResult = await fetchPage(candidateUrl, 4_000);
+                const summary = candidateResult.error ? "" : summarizeListPage(candidateResult.text);
+                enriched.push(summary ? `${line}（${summary}）` : line);
+              } catch {
+                enriched.push(line);
+              }
+            }
+            staleCandidates = `\n\n[自动检索到的同站候选列表入口（已尝试读取各入口最新日期与记录数），请优先使用最新日期更近、记录更完整的栏目：\n${enriched.join("\n")}\n]`;
           }
         } catch {
           // ignore
