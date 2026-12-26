@@ -684,17 +684,35 @@ class BingSearcher implements Searcher {
     const filter = timeRange ? timeFilter[timeRange] : undefined;
     if (filter) params.set("filters", `ex1:"${filter}"`);
 
-    const html = await fetchHtmlWithSafeRedirects(
-      "Bing ",
-      `https://www.bing.com/search?${params.toString()}`,
-      (host) => host === "bing.com" || host === "www.bing.com" || host === "cn.bing.com",
-      {
-        "User-Agent": BROWSER_USER_AGENT,
-        Accept: "text/html,application/xhtml+xml",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-      },
-      5_000,
-    );
+    const headers = {
+      "User-Agent": BROWSER_USER_AGENT,
+      Accept: "text/html,application/xhtml+xml",
+      "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    };
+    const allowed = (host: string) =>
+      host === "bing.com" || host === "www.bing.com" || host === "cn.bing.com";
+    let html: string;
+    try {
+      html = await fetchHtmlWithSafeRedirects(
+        "Bing ",
+        `https://www.bing.com/search?${params.toString()}`,
+        allowed,
+        headers,
+        5_000,
+      );
+    } catch (firstError) {
+      try {
+        html = await fetchHtmlWithSafeRedirects(
+          "Bing ",
+          `https://cn.bing.com/search?${params.toString()}`,
+          allowed,
+          headers,
+          5_000,
+        );
+      } catch {
+        throw firstError;
+      }
+    }
     return parseBingResults(html, count);
   }
 
@@ -2619,6 +2637,7 @@ export class SimpleAgent {
   private imageReferers = new Map<string, string>();
   private attachmentUrls = new Set<string>();
   private chatDeadline = 0;
+  private searchCache = new Map<string, string>();
   private readonly systemPrompt: string;
   private readonly onEvent?: AgentEventSink;
   private readonly fileOutputs: boolean;
@@ -2770,6 +2789,17 @@ export class SimpleAgent {
         : 10;
       if (!query) return "web_search 缺少 query 参数";
       const MAX_SEARCH_CALLS = 12;
+      const cacheKey = `search:${query}|${maxResults}`;
+      const cached = this.searchCache.get(cacheKey);
+      if (cached) {
+        this.emit({
+          role: "tool",
+          name: "web_search",
+          arguments: { query, max_results: maxResults },
+          result: `cached results`,
+        });
+        return cached;
+      }
       if (this.searchCalls >= MAX_SEARCH_CALLS) {
         const message = `本轮 web_search 调用已达上限（${MAX_SEARCH_CALLS} 次），请直接基于已有搜索结果作答，或用 web_fetch 打开已有链接继续核查。`;
         this.emit({
@@ -2780,10 +2810,11 @@ export class SimpleAgent {
         });
         return message;
       }
-      this.searchCalls += 1;
       try {
         const hits = await this.resolveSearcher().search(query, maxResults);
+        this.searchCalls += 1;
         const text = this.formatSearchHits(hits);
+        this.searchCache.set(cacheKey, text);
         this.emit({
           role: "tool",
           name: "web_search",
@@ -2829,16 +2860,29 @@ export class SimpleAgent {
           });
           return message;
         }
-        this.searchCalls += 1;
+        const routedCacheKey = `search:${searchQuery}|10`;
+        const routedCached = this.searchCache.get(routedCacheKey);
+        if (routedCached) {
+          this.emit({
+            role: "tool",
+            name: "web_fetch",
+            arguments: { url },
+            result: `rerouted cached search`,
+          });
+          return routedCached;
+        }
         try {
           const hits = await this.resolveSearcher().search(searchQuery, 10);
+          this.searchCalls += 1;
+          const routedText = this.formatSearchHits(hits);
+          this.searchCache.set(routedCacheKey, routedText);
           this.emit({
             role: "tool",
             name: "web_fetch",
             arguments: { url },
             result: `rerouted search: ${hits.length} results`,
           });
-          return this.formatSearchHits(hits);
+          return routedText;
         } catch (exc) {
           const message = describeError(exc);
           this.emit({
@@ -3015,6 +3059,7 @@ export class SimpleAgent {
   async chat(userMessage: string): Promise<string> {
     this.session.add("user", userMessage);
     this.searchCalls = 0;
+    this.searchCache.clear();
     this.imageReferers.clear();
     this.attachmentUrls = new Set(
       Array.from(userMessage.matchAll(MARKDOWN_IMAGE_RE), (match) => match[1]),
@@ -3032,8 +3077,8 @@ export class SimpleAgent {
       { role: "user", content: userContent },
     ];
 
-    const MAX_TOOL_ROUNDS = 10;
-    const MAX_TOOL_CALLS = 24;
+    const MAX_TOOL_ROUNDS = 12;
+    const MAX_TOOL_CALLS = 32;
     const startedAt = Date.now();
     const TIME_BUDGET_MS = 105_000;
     this.chatDeadline = startedAt + TIME_BUDGET_MS;
